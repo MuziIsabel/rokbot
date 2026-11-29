@@ -27,6 +27,7 @@
         <p id="web-lead" class="web-lead">可以输入 6 位配对码，或直接输入管理员密码，登录后即可在这个浏览器里使用你的 Bot。</p>
         <form id="web-form" class="web-form" hidden>
           <p id="web-message" class="auth-bubble" role="alert" hidden></p>
+          <label class="composer"><span class="sr-only">用户名</span><input id="web-username" name="username" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="32" placeholder="用户名（配对码或默认管理员可留空）" /></label>
           <div class="composer">
             <label class="sr-only" for="web-code">配对码或管理员密码</label>
             <input id="web-code" type="password" name="code" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="128" required placeholder="配对码或管理员密码" />

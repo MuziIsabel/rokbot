@@ -8,8 +8,11 @@ import { createLoginStage } from './login.js';
 
 const sessionPaths = new Set(['/admin/api/session', '/admin/api/login', '/admin/api/setup']);
 const expiredSession = () => new Error(t('会话已过期，请重新登录。'));
+const adminOnlyPages = new Set(['clients']);
+const adminOnlyTabs = new Set(['devices/network', 'devices/execution', 'devices/federation', 'bots/apps', 'bots/sharing', 'bots/migrate']);
+const inheritedReadonlyPanels = new Set(['model', 'speech', 'media', 'web-services', 'harness', 'skills', 'prompts', 'webhooks']);
 let initialized = false, state = null, route = null, poll = null, toastTimer;
-let consoleSession = null, statusPending = null;
+let consoleSession = null, statusPending = null, currentUser = null;
 
 function toast(message, error = false) {
   clearTimeout(toastTimer);
@@ -96,14 +99,19 @@ $('#nav-toggle').innerHTML = icon('menu');
 function showAuth(message = '') {
   consoleSession?.abort(); consoleSession = null;
   statusPending?.abort(); statusPending = null;
-  clearInterval(poll); poll = null; state = null;
+  clearInterval(poll); poll = null; state = null; currentUser = null;
   $('#console').hidden = true; $('#loading').hidden = true; $('#auth-screen').hidden = false;
   $('#auth-title').textContent = initialized ? t('登录 Host') : t('设置 Host');
   $('#setup-key-label').hidden = initialized;
   $('#setup-key').required = !initialized;
   $('#setup-key').placeholder = t('初始化密钥，见数据目录中的 setup-key 文件');
+  const userLabel = $('#auth-username-label'), userInput = $('#auth-username');
+  if (userLabel && userInput) {
+    userLabel.hidden = !initialized;
+    userInput.value = '';
+  }
   $('#auth-password').autocomplete = initialized ? 'current-password' : 'new-password';
-  $('#auth-password').placeholder = initialized ? t('管理员密码') : t('新的管理员密码，至少 12 个字符');
+  $('#auth-password').placeholder = initialized ? t('密码') : t('新的管理员密码，至少 12 个字符');
   $('#auth-submit').setAttribute('aria-label', initialized ? t('登录') : t('创建管理员'));
   $('#auth-password').value = '';
   for (const view of Object.values(views)) view.reset?.();
@@ -148,8 +156,57 @@ function applyBlock(panel, block) {
   }
 }
 
+function applyRoleLocks() {
+  const isMember = currentUser?.role === 'member';
+  for (const link of all('#nav .nav-item[data-route]')) {
+    link.hidden = isMember && adminOnlyPages.has(link.dataset.route);
+  }
+  if (route) {
+    for (const tabLink of all('#page-head .route-tab[data-tab]')) {
+      tabLink.hidden = isMember && adminOnlyTabs.has(`${route.page.id}/${tabLink.dataset.tab}`);
+    }
+  }
+  const hostInput = $('#profile-form [name=hostName]');
+  if (hostInput) hostInput.disabled = isMember;
+  const policyEl = $('#model-device-policy');
+  if (policyEl) policyEl.hidden = isMember;
+
+  let banner = $('#inherited-config-banner');
+  const activePanels = route ? viewsOf(route.tab) : [];
+  const showBanner = isMember && activePanels.some(id => inheritedReadonlyPanels.has(id));
+  if (!banner && showBanner) {
+    banner = node('p', 'hint', t('当前后台配置跟随管理员设置（只读），如需调整请联系管理员。'));
+    banner.id = 'inherited-config-banner';
+    $('#page-head').append(banner);
+  } else if (banner) {
+    banner.hidden = !showBanner;
+  }
+
+  for (const id of inheritedReadonlyPanels) {
+    const panel = $(`[data-panel="${id}"]`);
+    if (!panel) continue;
+    for (const el of panel.querySelectorAll('input, textarea, select, sand-select, button[type="submit"], #hook-add, #add-model-provider, #add-model-profile, #sync-model-contexts, #auto-fill-model-contexts')) {
+      if (isMember) {
+        if (!el.hasAttribute('data-inherited-readonly')) {
+          el.dataset.inheritedWasDisabled = el.disabled ? '1' : '0';
+          el.setAttribute('data-inherited-readonly', '1');
+        }
+        el.disabled = true;
+      } else if (el.hasAttribute('data-inherited-readonly')) {
+        el.disabled = el.dataset.inheritedWasDisabled === '1';
+        el.removeAttribute('data-inherited-readonly');
+        delete el.dataset.inheritedWasDisabled;
+      }
+    }
+  }
+}
+
 function showRoute(scrollTo = null) {
-  const next = resolve(location.hash, location.search);
+  let next = resolve(location.hash, location.search);
+  if (currentUser?.role === 'member' && (adminOnlyPages.has(next.page.id) || adminOnlyTabs.has(`${next.page.id}/${next.tab.id}`))) {
+    next = resolve('#/overview');
+    history.replaceState(history.state, '', `${location.pathname}${next.hash}`);
+  }
   if (next.hash !== location.hash || new URLSearchParams(location.search).has('view')) {
     const params = new URLSearchParams(location.search); params.delete('view');
     const search = params.size ? `?${params}` : '';
@@ -161,6 +218,7 @@ function showRoute(scrollTo = null) {
   const { page, tab } = route;
   markNavigation($('#sidebar'), page);
   renderPageHead($('#page-head'), page, tab);
+  applyRoleLocks();
   const shown = viewsOf(tab);
   $('#page').className = `page ${tab.layout ?? page.layout ?? ''}`.trim();
   $('#page').dataset.route = `${page.id}/${tab.id}`;
@@ -176,6 +234,7 @@ function showRoute(scrollTo = null) {
     createView(id).then(view => {
       if (route !== next) return;
       for (const block of tab.blocks.filter(block => block.view === id)) applyBlock(panelFor(id), block);
+      applyRoleLocks();
       return view.load?.();
     }).catch(error => toast(error.message, true));
   }
@@ -218,6 +277,8 @@ async function refresh(showError = false) {
     const next = await api('/admin/api/status', { signal: request.signal });
     if (request !== statusPending) return;
     state = next;
+    if (next.user) currentUser = next.user;
+    applyRoleLocks();
     setHealth(...hostTitle());
     for (const [id, view] of Object.entries(views)) view.status?.(state, isActive(id));
   } catch (error) {
@@ -242,9 +303,12 @@ $('#auth-form').addEventListener('submit', event => {
   busy($('#auth-submit'), async () => {
     loginStage.thinking();
     try {
+      const username = $('#auth-username')?.value?.trim() || '';
       await api(`/admin/api/${initialized ? 'login' : 'setup'}`, { method: 'POST',
-        body: { setupKey: $('#setup-key').value, password: $('#auth-password').value } });
+        body: { setupKey: $('#setup-key').value, ...(username ? { username } : {}), password: $('#auth-password').value } });
       initialized = true;
+      const session = await api('/admin/api/session');
+      currentUser = session.user ?? null;
       await loginStage.success();
       await showConsole();
     } catch (error) {
@@ -270,6 +334,7 @@ document.addEventListener('rokbot:logout', () => showAuth());
 try {
   const session = await api('/admin/api/session');
   initialized = session.initialized;
+  currentUser = session.user ?? null;
   const params = new URLSearchParams(location.search);
   showRoute();
   if (params.has('authorization')) {

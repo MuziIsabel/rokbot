@@ -45,6 +45,7 @@ export const modules = {
   diagnostics: ['diagnostics.js', 'createDiagnosticsPage', { lazy: true }],
   backup: ['backup.js', 'createBackupPage', { lazy: true }],
   migrate: ['migrate.js', 'createMigratePage', { lazy: true }],
+  users: ['users.js', 'createUsersPage'],
 };
 
 // The model form keeps one save bar for all of its sections; both model tabs show it.
@@ -99,10 +100,11 @@ export const pages = [
       { id: 'migrate', label: '从 Grok Bot 迁移', blocks: [{ view: 'migrate' }] },
     ] },
   { id: 'account', label: '安全与账号', icon: 'shield',
-    description: '管理员资料、登录状态，以及客户端修改模型配置的权限。',
+    description: '个人资料、登录状态、用户管理，以及客户端修改模型配置的权限。',
     tabs: [{ id: 'admin', label: '安全与账号', blocks: [
       { view: 'general', only: ['#profile-form', 'section:has(#logout)'] },
       { view: 'model', only: ['#model-device-policy'] },
+      { view: 'users' },
     ] }] },
   { id: 'system', label: '系统设置与日志', icon: 'settings',
     description: 'Host 运行信息、界面外观，以及模型路由、通知和 Webhook 的记录。',

@@ -58,8 +58,10 @@ form.addEventListener('submit', async event => {
   $('.auth-talk').classList.add('pending');
   $('#web-submit').disabled = true;
   try {
+    const username = $('#web-username')?.value?.trim() || '';
     await call('/web/api/pair', {
       ...credential,
+      ...(username && credential.password !== undefined ? { username } : {}),
       deviceName: deviceName(),
       clientDeviceId: persistentClientDeviceId('web'),
     });
