@@ -5,15 +5,20 @@ import { validateAgentId } from "./library.mjs";
 export async function deleteAgentsWithLibrary(
   request,
   response,
-  { hostUrl, internalToken, library, automationWebhooks },
+  { hostUrl, internalToken, library, automationWebhooks, authorizeAgent = null, onDeleted = null, body: parsedBody = null },
 ) {
-  const body = await jsonBody(request);
+  const body = parsedBody ?? (await jsonBody(request));
   check(
     Array.isArray(body.ids) && body.ids.length <= 1000,
     400,
     "Bot ID 列表无效",
   );
-  for (const id of body.ids) validateAgentId(id);
+  for (const id of body.ids) {
+    validateAgentId(id);
+    if (authorizeAgent) {
+      check(await authorizeAgent(id), 404, "Bot 不存在");
+    }
+  }
   const controller = new AbortController();
   response.once("close", () => controller.abort());
   let upstream;
@@ -35,6 +40,7 @@ export async function deleteAgentsWithLibrary(
   if (upstream.ok) {
     await library.removeAgents(body.ids);
     await automationWebhooks?.removeAgents(body.ids);
+    if (onDeleted) await onDeleted(body.ids);
   }
   sendJson(response, upstream.status, value);
 }

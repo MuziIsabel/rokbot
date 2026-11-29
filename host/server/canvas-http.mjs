@@ -137,7 +137,7 @@ export const CANVAS_NOT_FOUND = `<!doctype html><html lang="zh-CN"><head><meta c
  * `store` is a CanvasStore; `authorize()` tells whether the request carries a valid device
  * credential (in-app links only).
  */
-export async function routeCanvas(request, response, path, url, { store, authorize = () => false }) {
+export async function routeCanvas(request, response, path, url, { store, authorize = () => false, authorizeMeta = null }) {
   if (path !== "/canvas" && !path.startsWith("/canvas/")) return false;
   const headers = {
     "cache-control": "no-store",
@@ -159,6 +159,7 @@ export async function routeCanvas(request, response, path, url, { store, authori
     // The credential is checked before the store, so an unauthenticated request learns nothing.
     if (!isCanvasId(match[1]) || !(await authorize(request))) return notFound();
     meta = await store.readMeta(match[1]);
+    if (meta && authorizeMeta && !(await authorizeMeta(request, meta))) return notFound();
     frameBase = `/canvas/app/${match[1]}`;
   } else if ((match = PAGE_RE.exec(path)) && CANVAS_TOKEN_RE.test(match[1])) {
     meta = await store.byToken(match[1]);

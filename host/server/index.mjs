@@ -71,6 +71,7 @@ import {
   attachmentDataUrl,
   UPLOAD_ATTACHMENT_JSON_LIMIT,
   uploadAttachmentViaChunks,
+  validateAttachmentFilename,
 } from "./attachments.mjs";
 import { DeviceConnections, proxyHttp, proxyWebSocket } from "./proxy.mjs";
 import { proxyLocalExec } from "./local-exec-proxy.mjs";
@@ -90,11 +91,13 @@ import {
   jsonBody,
   originFor,
   PAGE_POLICY,
+  parseJsonBody,
   RateLimit,
   securityHeaders,
   sendJson,
   verifyPassword,
 } from "./security.mjs";
+import { TenantStore, PRIMARY_USER_ID, VALID_OWNER_AGENT_ID_RE } from "./tenants.mjs";
 import { readJson } from "./storage.mjs";
 import { CanvasLinkOrigins, CanvasStore, configuredCanvasOrigin } from "./canvas-store.mjs";
 import { routeCanvas } from "./canvas-http.mjs";
@@ -314,6 +317,7 @@ export async function createSelfHostServer(options = {}) {
     }
   };
   const auth = await new Auth(dataDir, options.authOptions).load();
+  const tenants = await new TenantStore(dataDir, { hostDataDir }).load();
   const webClient = await new WebClient(dataDir, { auth }).load();
   const models = new Models(dataDir, {
     filename: options.modelFile ?? process.env.ROKBOT_MODEL_ENV ?? process.env.GROKBOT_MODEL_ENV,
@@ -358,7 +362,14 @@ export async function createSelfHostServer(options = {}) {
       actor?.kind === "admin" && auth.store.value.sessions.some(item => item.hash === actor.hash && item.expiresAt > Date.now()),
   }).load();
   const federation = await new Federation(dataDir, { profile, network, hostCall: internalHostClient(hostUrl, internalToken) }).load();
-  const push = await new PushService(dataDir, auth, { ...options.pushOptions, enabled: () => federation.role() === "primary" }).load();
+  const push = await new PushService(dataDir, auth, {
+    ...options.pushOptions,
+    enabled: () => federation.role() === "primary",
+    canDeliver: (dev, item) =>
+      !item?.agentId ||
+      item.agentId === "system" ||
+      tenants.canAccessAgent(dev.userId ?? PRIMARY_USER_ID, item.agentId),
+  }).load();
   const plugins = await new Plugins(dataDir, { connectors, skills, hostCall: internalHostClient(hostUrl, internalToken) }).load();
   const applications = await new Applications({ connectors, plugins, hostCall: internalHostClient(hostUrl, internalToken) }).load();
   const webhooks = await new Webhooks(dataDir).load();
@@ -414,13 +425,16 @@ export async function createSelfHostServer(options = {}) {
     connectors,
     webhooks,
   });
+  const canAccessAgent = (userId, agentId) => tenants.canAccessAgent(userId ?? PRIMARY_USER_ID, agentId);
+  const usageFilterFor = (userId, isAdmin) =>
+    isAdmin || !userId ? null : (row) => Boolean(row?.agentId && canAccessAgent(userId, row.agentId));
   // ?timeZone= (default: the Host's) and an optional ?period=today|7d|30d to return one period.
-  const usage = url => {
+  const usage = (url, { userId = null, isAdmin = true } = {}) => {
     const timeZone = url.searchParams.get('timeZone') || process.env.TZ || 'UTC', period = url.searchParams.get('period') || undefined;
     try { new Intl.DateTimeFormat('en', { timeZone }).format(); }
     catch { throw new HttpError(400, 'Invalid time zone'); }
     if (period && !USAGE_PERIODS.some(item => item.id === period)) throw new HttpError(400, 'Invalid period');
-    return usageSummary(join(dataDir, 'usage'), timeZone, new Date(), { period });
+    return usageSummary(join(dataDir, 'usage'), timeZone, new Date(), { period, rowFilter: usageFilterFor(userId, isAdmin) });
   };
   // The usage report (host/runtime/usage-report.mjs): ?timeZone=&range=today|7d|30d|all|custom
   // (&from=&to= local dates), filters ?model=&provider=&profile=&kind=&agent=&status=, a page of
@@ -428,20 +442,30 @@ export async function createSelfHostServer(options = {}) {
   // Bot and model profile names are looked up here; the ledger keeps only their ids.
   const usageHostCall = internalHostClient(hostUrl, internalToken);
   let usageNamesCache = null;
-  const usageNames = async () => {
-    if (usageNamesCache && Date.now() - usageNamesCache.at < 30000) return usageNamesCache.names;
-    const [agents, config] = await Promise.all([
-      usageHostCall('listAgents', {}, { signal: AbortSignal.timeout(4000) }).catch(() => null),
-      models.publicConfig().catch(() => null),
-    ]);
-    const names = {
-      agents: new Map((Array.isArray(agents) ? agents : []).filter(item => item?.id).map(item => [item.id, String(item.name ?? '').slice(0, 120) || item.id])),
-      profiles: new Map((config?.profiles ?? []).filter(item => item?.id).map(item => [item.id, item.name || item.model || item.id])),
-      providers: new Map((config?.providers ?? []).filter(item => item?.id).map(item => [item.id, item.name || item.id])),
+  const usageNames = async (userId = null, isAdmin = true) => {
+    if (!usageNamesCache || Date.now() - usageNamesCache.at >= 30000) {
+      const [agents, config] = await Promise.all([
+        usageHostCall('listAgents', {}, { signal: AbortSignal.timeout(4000) }).catch(() => null),
+        models.publicConfig().catch(() => null),
+      ]);
+      const names = {
+        agents: new Map((Array.isArray(agents) ? agents : []).filter(item => item?.id).map(item => [item.id, String(item.name ?? '').slice(0, 120) || item.id])),
+        profiles: new Map((config?.profiles ?? []).filter(item => item?.id).map(item => [item.id, item.name || item.model || item.id])),
+        providers: new Map((config?.providers ?? []).filter(item => item?.id).map(item => [item.id, item.name || item.id])),
+      };
+      // A failed bot lookup is retried on the next request instead of caching empty names.
+      if (Array.isArray(agents)) usageNamesCache = { at: Date.now(), names };
+      if (!Array.isArray(agents) && !usageNamesCache) {
+        if (isAdmin || !userId) return names;
+        return { ...names, agents: new Map() };
+      }
+    }
+    const cached = usageNamesCache.names;
+    if (isAdmin || !userId) return cached;
+    return {
+      ...cached,
+      agents: new Map([...cached.agents.entries()].filter(([id]) => canAccessAgent(userId, id))),
     };
-    // A failed bot lookup is retried on the next request instead of caching empty names.
-    if (Array.isArray(agents)) usageNamesCache = { at: Date.now(), names };
-    return names;
   };
   // Optional prices per model, per million tokens: { "model": { "input": 2, "output": 8, "cached": 0.5 } }.
   const usagePrices = async () => {
@@ -450,15 +474,18 @@ export async function createSelfHostServer(options = {}) {
       return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
     } catch { return null; }
   };
-  const usageReportFor = async url => {
+  const usageReportFor = async (url, { userId = null, isAdmin = true } = {}) => {
     const query = url.searchParams, timeZone = query.get('timeZone') || process.env.TZ || 'UTC';
     try { new Intl.DateTimeFormat('en', { timeZone }).format(); }
     catch { throw new HttpError(400, 'Invalid time zone'); }
     const filters = Object.fromEntries(['model', 'provider', 'profile', 'kind', 'agent', 'status']
       .map(key => [key, query.get(key) || undefined]).filter(([, value]) => value));
+    if (!isAdmin && userId && filters.agent && !canAccessAgent(userId, filters.agent)) {
+      throw new HttpError(404, 'Bot 不存在');
+    }
     const options = { timeZone, range: query.get('range') || '7d', from: query.get('from') || undefined, to: query.get('to') || undefined,
       filters, offset: Number(query.get('offset') ?? 0), limit: Number(query.get('limit') ?? 50),
-      names: await usageNames(), prices: await usagePrices() };
+      names: await usageNames(userId, isAdmin), prices: await usagePrices(), rowFilter: usageFilterFor(userId, isAdmin) };
     try {
       return query.get('export') === 'csv' ? await usageExport(join(dataDir, 'usage'), options) : await usageReport(join(dataDir, 'usage'), options);
     } catch (error) {
@@ -494,10 +521,12 @@ export async function createSelfHostServer(options = {}) {
     return null;
   }
   function canDeviceConfigureModel(found) {
+    if (found?.role === "member") return false;
     const policy = modelSettings.current();
     return Boolean(policy.envAllowed && policy.allowDeviceModelConfig && (isAdminPairedDevice(found) || policy.allowGuestModelConfig));
   }
   async function authorizeDeviceModel(request, found) {
+    check(found?.role !== "member", 403, "普通用户跟随管理员的模型配置，不可修改");
     const policy = modelSettings.current();
     check(policy.envAllowed && policy.allowDeviceModelConfig, 403, "Host 已禁用客户端模型配置");
     if (isAdminPairedDevice(found) || policy.allowGuestModelConfig) return;
@@ -510,12 +539,33 @@ export async function createSelfHostServer(options = {}) {
     }
     throw new HttpError(403, "当前设备无权配置模型，请使用管理员密码配对或提供管理密码");
   }
+  function consoleActor(request) {
+    const info = auth.sessionInfo(cookie(request, adminCookie));
+    check(info, 401, "请登录管理页面");
+    return info;
+  }
+  function requireAdmin(actor) {
+    check(actor?.role === "admin", 403, "仅管理员可执行此操作，普通用户跟随上级配置");
+  }
   function admin(request) {
-    check(
-      auth.adminSession(cookie(request, adminCookie)),
-      401,
-      "请登录管理页面",
-    );
+    const actor = consoleActor(request);
+    requireAdmin(actor);
+    return actor;
+  }
+  function withInheritedMeta(response, value, isAdmin) {
+    if (isAdmin) return value;
+    response.setHeader("x-rokbot-inherited-readonly", "1");
+    return { ...value, readOnly: true, inheritedFrom: "host-admin" };
+  }
+  function filterModelForUser(modelConfig, userId, isAdmin) {
+    if (isAdmin || !modelConfig || typeof modelConfig !== "object") return modelConfig;
+    const botRoutes = {};
+    if (modelConfig.botRoutes && typeof modelConfig.botRoutes === "object") {
+      for (const [aid, route] of Object.entries(modelConfig.botRoutes)) {
+        if (canAccessAgent(userId, aid)) botRoutes[aid] = route;
+      }
+    }
+    return { ...modelConfig, botRoutes };
   }
   function session(response, token, origin) {
     response.setHeader(
@@ -636,7 +686,7 @@ export async function createSelfHostServer(options = {}) {
     return url.origin;
   }
   const webStatus = origin => ({ ...webClient.status(), url: `${peerOrigin(origin, true)}/web/` });
-  async function hostStatus({ includeProfile = false } = {}) {
+  async function hostStatus({ includeProfile = false, userId = null } = {}) {
     try {
       const result = await fetch(new URL("/api/listAgents", hostUrl), {
         method: "POST",
@@ -656,10 +706,13 @@ export async function createSelfHostServer(options = {}) {
       }
       const agents = await result.json();
       if (!Array.isArray(agents)) return { connected: false, agents: [] };
+      const scoped = userId
+        ? agents.filter((item) => item?.id && canAccessAgent(userId, item.id))
+        : agents;
       return {
         connected: true,
-        busy: agents.some((item) => item.isRunning),
-        agents: agents
+        busy: scoped.some((item) => item.isRunning),
+        agents: scoped
           .filter((item) => !item.isHiddenFromSidebar)
           .map((item) => ({
             id: item.id,
@@ -678,22 +731,38 @@ export async function createSelfHostServer(options = {}) {
       return { connected: false, agents: [] };
     }
   }
-  async function verifyAgent(agentId, { includeProfile = false } = {}) {
+  async function verifyAgent(agentId, { includeProfile = false, userId = null } = {}) {
     validateAgentId(agentId);
-    const status = await hostStatus({ includeProfile });
+    if (userId) check(canAccessAgent(userId, agentId), 404, "Bot 不存在");
+    const status = await hostStatus({ includeProfile, userId });
     check(status.connected, 503, "Host 暂不可用，无法读取 Bot 资料库");
     const agent = status.agents.find((item) => item.id === agentId);
     check(agent, 404, "Bot 不存在");
     return agent;
   }
+  async function revokeUserDevices(deviceIds) {
+    for (const did of deviceIds ?? []) {
+      await push.revoke(did);
+      tickets.revoke(did);
+      connections.revoke(did);
+    }
+  }
   async function adminRoutes(request, response, path, origin, url) {
     const method = request.method;
     if (method !== "GET") adminMutation(request, origin);
     if (method === "GET" && path === "/admin/api/session") {
+      const info = auth.sessionInfo(cookie(request, adminCookie));
       return sendJson(response, 200, {
         initialized: auth.initialized,
-        authenticated: auth.adminSession(cookie(request, adminCookie)),
+        authenticated: Boolean(info),
         publicUrl: origin,
+        user: info ? {
+          id: info.userId,
+          tenantId: info.tenantId,
+          username: info.username,
+          displayName: info.displayName,
+          role: info.role,
+        } : null,
       });
     }
     if (
@@ -702,21 +771,59 @@ export async function createSelfHostServer(options = {}) {
     ) {
       limiter.check(`admin:${request.socket.remoteAddress}`, 5);
       const body = await jsonBody(request);
-      const token = path.endsWith("/setup")
-        ? await auth.setup(body.setupKey, body.password)
-        : await auth.login(body.password);
+      let token;
+      if (path.endsWith("/setup")) {
+        token = await auth.setup(body.setupKey, body.password);
+        await tenants.ensureUserWorkspace(PRIMARY_USER_ID, tenants.defaultTenantId);
+      } else {
+        token = await auth.login(body.password, { username: body.username });
+      }
       session(response, token, origin);
       return sendJson(response, 200, { ok: true });
     }
-    admin(request);
-    if (method === 'GET' && path === '/admin/api/voice') return sendJson(response, 200, voiceConfig.publicConfig());
-    if (method === 'PUT' && path === '/admin/api/voice') return sendJson(response, 200, await voiceConfig.save(await jsonBody(request, 512 * 1024)));
+    const actor = consoleActor(request);
+    const isAdmin = actor.role === "admin";
+    const userId = actor.userId;
+
+    if (path === "/admin/api/users") {
+      requireAdmin(actor);
+      if (method === "GET") return sendJson(response, 200, { users: auth.users() });
+      if (method === "POST") {
+        const created = await auth.createUser(await jsonBody(request));
+        await tenants.ensureUserWorkspace(created.id, created.tenantId);
+        return sendJson(response, 201, { user: created });
+      }
+      throw new HttpError(405, "Method not allowed");
+    }
+    const userItemMatch = /^\/admin\/api\/users\/([a-z0-9][a-z0-9_-]{1,62})$/.exec(path);
+    if (userItemMatch) {
+      requireAdmin(actor);
+      const targetId = userItemMatch[1];
+      if (method === "PATCH") {
+        const result = await auth.updateUser(targetId, await jsonBody(request));
+        await revokeUserDevices(result.revokedDeviceIds);
+        return sendJson(response, 200, { user: result.user });
+      }
+      if (method === "DELETE") {
+        const result = await auth.deleteUser(targetId, { actorId: userId });
+        await revokeUserDevices(result.revokedDeviceIds);
+        await profile.removeUser(targetId);
+        await tenants.removeUserWorkspace(targetId);
+        return sendJson(response, 200, { ok: true });
+      }
+      throw new HttpError(405, "Method not allowed");
+    }
+
+    if (method === 'GET' && path === '/admin/api/voice') return sendJson(response, 200, withInheritedMeta(response, voiceConfig.publicConfig(), isAdmin));
+    if (method === 'PUT' && path === '/admin/api/voice') { requireAdmin(actor); return sendJson(response, 200, await voiceConfig.save(await jsonBody(request, 512 * 1024))); }
     if (method === 'POST' && path === '/admin/api/voice/voices') {
+      requireAdmin(actor);
       limiter.check(`voice-catalog:${request.socket.remoteAddress}`, 30);
       const input = await jsonBody(request);
       return sendJson(response, 200, await listFishVoices(voiceConfig.resolveCatalogConfig(input.tts), input));
     }
     if (method === 'POST' && path === '/admin/api/voice/test') {
+      requireAdmin(actor);
       limiter.check(`voice-test:${request.socket.remoteAddress}`, 6);
       const { text } = await jsonBody(request, 8192);
       check(typeof text === 'string' && text.length <= 300, 400, '试听文字最多 300 字');
@@ -727,41 +834,66 @@ export async function createSelfHostServer(options = {}) {
       response.writeHead(200, { 'content-type': 'audio/wav', 'content-length': wav.length });
       return response.end(wav);
     }
-    if (path === '/admin/api/auto-approve' || path.startsWith('/admin/api/auto-approve/'))
+    // Auto-approve rules, the approval audit log and "always allow" grants are Host-wide policy.
+    if (path === '/admin/api/auto-approve' || path.startsWith('/admin/api/auto-approve/')) {
+      requireAdmin(actor);
       return autoApproveAdmin(request, response, path, autoApproveStore);
-    if (await migrateAdmin(request, response, path, migration, { url, baseUrl: canonical ?? origin })) return;
-    if (await tailcatAdmin(request, response, path, network)) return;
-    if (await applicationsAdmin(request, response, path, applications, webhookOrigin(request, origin), { kind: 'admin', hash: hash(cookie(request, adminCookie)) })) return;
-    if (await backupAdmin(request, response, path, configBackup)) return;
-    if (await diagnosticsAdmin(request, response, path, async () => collectHostDiagnostics({
-      dataDir,
-      stateDir: resolve(process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR ?? join(dataDir, 'runtime')),
-      startedAt: bootAt,
-      hostVersion: await readHostVersion(),
-      hostStatus,
-      skills,
-      applications,
-    }))) return;
-    if (await adminExtensions(request, response, path, { harness, skills, executionNode, plugins, webhooks, verifyAgent, sharing, federation, mediaSettings, webSettings, webServices, prompts })) return;
+    }
+    if (path === '/admin/api/migrate' || path.startsWith('/admin/api/migrate/')) {
+      requireAdmin(actor);
+      if (await migrateAdmin(request, response, path, migration, { url, baseUrl: canonical ?? origin })) return;
+    }
+    if (path === '/admin/api/network' || path.startsWith('/admin/api/network/')) {
+      requireAdmin(actor);
+      if (await tailcatAdmin(request, response, path, network)) return;
+    }
+    if (path === '/admin/api/apps' || path.startsWith('/admin/api/apps/')) {
+      requireAdmin(actor);
+      if (await applicationsAdmin(request, response, path, applications, webhookOrigin(request, origin), { kind: 'admin', hash: actor.hash, userId })) return;
+    }
+    if (await adminExtensions(request, response, path, { harness, skills, executionNode, plugins, webhooks, verifyAgent, sharing, federation, mediaSettings, webSettings, webServices, prompts, isAdmin, userId, canAccessAgent })) return;
+    // Host diagnostics and the redacted config backup are admin-only, same as every other
+    // console surface: a member reaching them is a refusal, not a read-only view.
+    if (path === '/admin/api/diagnostics') {
+      requireAdmin(actor);
+      if (await diagnosticsAdmin(request, response, path, async () => collectHostDiagnostics({
+        dataDir,
+        stateDir: resolve(process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR ?? join(dataDir, 'runtime')),
+        startedAt: bootAt,
+        hostVersion: await readHostVersion(),
+        hostStatus,
+        skills,
+        applications,
+      }))) return;
+    }
+    if (path === '/admin/api/backup' || path.startsWith('/admin/api/backup/')) {
+      requireAdmin(actor);
+      if (await backupAdmin(request, response, path, configBackup)) return;
+    }
     if (method === 'GET' && path === '/admin/api/speech')
-      return sendJson(response, 200, speech.publicConfig());
-    if (method === 'PUT' && path === '/admin/api/speech')
+      return sendJson(response, 200, withInheritedMeta(response, speech.publicConfig(), isAdmin));
+    if (method === 'PUT' && path === '/admin/api/speech') {
+      requireAdmin(actor);
       return sendJson(response, 200, await speech.save(await jsonBody(request)));
+    }
     if (method === 'POST' && path === '/admin/api/speech/test') {
+      requireAdmin(actor);
       limiter.check(`speech-test:${request.socket.remoteAddress}`, 10);
       return speech.route(request, response);
     }
-    if (path === "/admin/api/connectors" || path.startsWith("/admin/api/connectors/"))
+    if (path === "/admin/api/connectors" || path.startsWith("/admin/api/connectors/")) {
+      requireAdmin(actor);
       return sendJson(response, 200, await connectors.route("admin", method, path,
         method === "GET" ? {} : await jsonBody(request, 512 * 1024), webhookOrigin(request, origin),
-        { kind: "admin", hash: hash(cookie(request, adminCookie)) }));
+        { kind: "admin", hash: actor.hash, userId }));
+    }
     if (method === "GET" && path === "/admin/api/profile")
-      return sendJson(response, 200, profile.current());
+      return sendJson(response, 200, await profile.currentAsync(userId, actor.displayName));
     if (method === "PUT" && path === "/admin/api/profile")
       return sendJson(
         response,
         200,
-        await profile.save(await jsonBody(request, 3 * 1024 * 1024), { allowHostName: true }),
+        await profile.save(await jsonBody(request, 3 * 1024 * 1024), { allowHostName: isAdmin, userId }),
       );
     if (method === "POST" && path === "/admin/api/logout") {
       await auth.logout(cookie(request, adminCookie));
@@ -769,6 +901,7 @@ export async function createSelfHostServer(options = {}) {
       return sendJson(response, 200, { ok: true });
     }
     if (method === "GET" && path === "/admin/api/vnc/viewer") {
+      requireAdmin(actor);
       // Refresh first so the answer is current (a few ms: one /proc read and one noVNC HEAD).
       await executionNode.viewerTarget('desktop').catch(() => {});
       return sendJson(response, 200, { desktop: vncViewers.desktop(), fork: vncViewers.fork() });
@@ -776,20 +909,36 @@ export async function createSelfHostServer(options = {}) {
     if (method === "GET" && path === "/admin/api/status") {
       const [model, host] = await Promise.all([
         models.publicConfig(),
-        hostStatus(),
+        hostStatus({ userId }),
       ]);
+      const userNotifications = notifications.list(null, {
+        filter: (item) => item.agentId === "system" || canAccessAgent(userId, item.agentId),
+      });
       return sendJson(response, 200, {
         startedAt: bootAt,
         publicUrl: origin,
-        model: { ...model, devicePolicy: modelSettings.current() },
+        user: {
+          id: actor.userId,
+          tenantId: actor.tenantId,
+          username: actor.username,
+          displayName: actor.displayName,
+          role: actor.role,
+        },
+        hostConfigReadOnly: !isAdmin,
+        model: {
+          ...filterModelForUser(model, userId, isAdmin),
+          devicePolicy: modelSettings.current(),
+          ...(!isAdmin ? { readOnly: true, inheritedFrom: "host-admin" } : {}),
+        },
         host: { ...host, waitingForExecutionNode: !host.connected &&
           (process.env.ROKBOT_REQUIRE_EXECUTION_NODE ?? process.env.GROKBOT_REQUIRE_EXECUTION_NODE) === '1' && !executionNode.store.value.config.enabled },
-        devices: push.devices(),
-        pairingKeys: auth.pairingKeys(),
+        devices: push.devices({ userId }),
+        pairingKeys: auth.pairingKeys({ userId }),
         webClient: webStatus(origin),
         notifications: {
           ...notificationSettings.current(),
-          count: notifications.store.value.items.length,
+          ...(!isAdmin ? { readOnly: true, inheritedFrom: "host-admin" } : {}),
+          count: userNotifications.length,
           onlineSubscribers: notifications.clients.size,
           providers: [
             { id: "sse", name: "在线客户端", status: "ready" },
@@ -803,48 +952,65 @@ export async function createSelfHostServer(options = {}) {
         },
       });
     }
-    if (method === "GET" && path === "/admin/api/model/routing-log")
-      return sendJson(response, 200, { items: await recentRouting(join(dataDir, 'routing')) });
-    if (method === "GET" && path === "/admin/api/model")
-      return sendJson(response, 200, { ...(await models.publicConfig()), devicePolicy: modelSettings.current() });
+    if (method === "GET" && path === "/admin/api/model/routing-log") {
+      const items = await recentRouting(join(dataDir, 'routing'));
+      return sendJson(response, 200, {
+        items: isAdmin ? items : items.filter((item) => !item?.agentId || canAccessAgent(userId, item.agentId)),
+      });
+    }
+    if (method === "GET" && path === "/admin/api/model") {
+      const config = filterModelForUser(await models.publicConfig(), userId, isAdmin);
+      return sendJson(response, 200, withInheritedMeta(response, { ...config, devicePolicy: modelSettings.current() }, isAdmin));
+    }
     if (method === "GET" && path === "/admin/api/model/policy")
-      return sendJson(response, 200, modelSettings.current());
-    if (method === "PUT" && path === "/admin/api/model/policy")
+      return sendJson(response, 200, withInheritedMeta(response, modelSettings.current(), isAdmin));
+    if (method === "PUT" && path === "/admin/api/model/policy") {
+      requireAdmin(actor);
       return sendJson(response, 200, await modelSettings.save(await jsonBody(request)));
+    }
     if (method === "GET" && path === "/admin/api/usage")
-      return sendJson(response, 200, await usage(new URL(request.url, origin)));
+      return sendJson(response, 200, await usage(new URL(request.url, origin), { userId, isAdmin }));
     if (method === "GET" && path === "/admin/api/usage/report")
-      return sendJson(response, 200, await usageReportFor(new URL(request.url, origin)));
-    if (method === "PUT" && path === "/admin/api/model")
+      return sendJson(response, 200, await usageReportFor(new URL(request.url, origin), { userId, isAdmin }));
+    if (method === "PUT" && path === "/admin/api/model") {
+      requireAdmin(actor);
       return sendJson(
         response,
         200,
         { ...(await models.save(await jsonBody(request))), devicePolicy: modelSettings.current() },
       );
+    }
     if (method === "POST" && path === "/admin/api/model/catalog") {
+      requireAdmin(actor);
       limiter.check(`model-catalog:${request.socket.remoteAddress}`, 30);
       return sendJson(response, 200, await models.catalog(await jsonBody(request)));
     }
     if (method === "POST" && path === "/admin/api/model/resolve") {
+      requireAdmin(actor);
       limiter.check(`model-resolve:${request.socket.remoteAddress}`, 30);
       return sendJson(response, 200, await models.resolve(await jsonBody(request)));
     }
     if (method === "POST" && path === "/admin/api/model/sync-contexts") {
+      requireAdmin(actor);
       limiter.check(`model-sync-contexts:${request.socket.remoteAddress}`, 12);
       const syncResult = await models.syncAllProviders({ force: true, clearObserved: true });
       return sendJson(response, 200, { ...(await models.publicConfig()), devicePolicy: modelSettings.current(), syncResult });
     }
     if (method === "PUT" && path === "/admin/api/model/sync-settings") {
+      requireAdmin(actor);
       return sendJson(response, 200, { ...(await models.saveSyncSettings(await jsonBody(request))), devicePolicy: modelSettings.current() });
     }
     if (method === "POST" && path === "/admin/api/model/observed/clear") {
+      requireAdmin(actor);
       return sendJson(response, 200, { ...(await models.clearObserved(await jsonBody(request, 64 * 1024, { allowEmpty: true }))), devicePolicy: modelSettings.current() });
     }
     if (method === "POST" && path === "/admin/api/model/classify") {
+      requireAdmin(actor);
       limiter.check(`classifier-test:${request.socket.remoteAddress}`, 10);
       return sendJson(response, 200, await models.classify(await jsonBody(request)));
     }
     if (method === "POST" && path === "/admin/api/model/test") {
+      requireAdmin(actor);
       limiter.check(`model-test:${request.socket.remoteAddress}`, 5);
       return sendJson(
         response,
@@ -854,7 +1020,7 @@ export async function createSelfHostServer(options = {}) {
     }
     const summarize = /^\/admin\/api\/agents\/([a-f0-9-]{1,128})\/summarize$/.exec(path);
     if (method === 'POST' && summarize) {
-      const agent = await verifyAgent(summarize[1]);
+      const agent = await verifyAgent(summarize[1], { userId });
       check(!agent.isRunning, 409, 'Bot 正在运行，请在任务结束后再压缩');
       limiter.check(`manual-summary:${summarize[1]}`, 4, 10 * 60_000);
       const result = await internalHostClient(hostUrl, internalToken)('localApplicationRpc', {
@@ -867,39 +1033,51 @@ export async function createSelfHostServer(options = {}) {
         const status = await internalHostClient(hostUrl, internalToken)('localApplicationRpc', {
           action: 'rokbot.auto-compaction-status',
         }, { signal: AbortSignal.timeout(2500) }).catch(() => null);
-        return sendJson(response, 200, { settings: autoCompactionSettings.current(), status });
+        return sendJson(response, 200, withInheritedMeta(response, { settings: autoCompactionSettings.current(), status }, isAdmin));
       }
       if (method === 'PUT') {
+        requireAdmin(actor);
         return sendJson(response, 200, { settings: await autoCompactionSettings.save(await jsonBody(request)) });
       }
     }
-    if (method === "POST" && path === "/admin/api/pairing-keys")
-      return sendJson(response, 201, await auth.createPairing());
+    if (method === "POST" && path === "/admin/api/pairing-keys") {
+      const body = await jsonBody(request, 8192, { allowEmpty: true });
+      const targetUserId = typeof body?.userId === "string" && body.userId.trim() ? body.userId.trim() : userId;
+      if (targetUserId !== userId) requireAdmin(actor);
+      return sendJson(response, 201, await auth.createPairing({ userId: targetUserId, createdBy: userId }));
+    }
     if (path === "/admin/api/web-client") {
+      if (method !== "GET") requireAdmin(actor);
       if (method === "PUT") {
         check(String(request.headers["content-type"] ?? "").split(";")[0].trim() === "application/zip", 415, "请上传 ZIP 格式的网页版界面包");
         await webClient.install(await rawBody(request));
       }
       else if (method === "PATCH") await webClient.setEnabled((await jsonBody(request)).enabled);
       else if (method === "DELETE") await webClient.remove();
-      if (["GET", "PUT", "PATCH", "DELETE"].includes(method)) return sendJson(response, 200, webStatus(origin));
+      if (["GET", "PUT", "PATCH", "DELETE"].includes(method)) return sendJson(response, 200, withInheritedMeta(response, webStatus(origin), isAdmin));
     }
     if (method === "POST" && path === "/admin/api/web-client/open") {
-      // Opens the web client in the administrator's own browser without a pairing code: its sign-in
+      // Opens the web client in the user's own browser without a pairing code: its sign-in
       // page exchanges the ticket for a cookie of the web client's origin. The fragment stays out of logs.
       check(webClient.available, 409, "请先上传并启用网页版");
       const { deviceName, clientDeviceId } = await jsonBody(request);
       const ticket = webClient.issueTicket(
         typeof deviceName === "string" && deviceName.trim() ? deviceName : "网页版",
-        { clientDeviceId },
+        { clientDeviceId, userId },
       );
       return sendJson(response, 201, { ok: true, url: `${peerOrigin(origin, true)}/web/login#ticket=${ticket}` });
     }
     if (method === "POST" && path === "/admin/api/devices/deduplicate") {
-      return sendJson(response, 200, { ok: true, ...(await push.deduplicateDevices({ revokeDevice })) });
+      return sendJson(response, 200, { ok: true, ...(await push.deduplicateDevices({ revokeDevice, userId })) });
     }
+    const ensureDeviceOwner = (deviceId) => {
+      const dev = auth.device(deviceId);
+      check(dev && (isAdmin || (dev.userId ?? PRIMARY_USER_ID) === userId), 404, "设备不存在");
+      return dev;
+    };
     const deviceName = /^\/admin\/api\/devices\/([a-f0-9-]{36})$/.exec(path);
     if (method === "PATCH" && deviceName) {
+      ensureDeviceOwner(deviceName[1]);
       const body = await jsonBody(request);
       return sendJson(response, 200, await push.rename(deviceName[1], body.name));
     }
@@ -907,44 +1085,65 @@ export async function createSelfHostServer(options = {}) {
       path,
     );
     if (method === "POST" && revoke) {
+      ensureDeviceOwner(revoke[1]);
       await revokeDevice(revoke[1]);
       return sendJson(response, 200, { ok: true });
     }
-    if (path === '/admin/api/notification-settings' && ['GET', 'PUT'].includes(method))
-      return sendJson(response, 200, method === 'GET' ? notificationSettings.current() : await notificationSettings.save(await jsonBody(request)));
+    if (path === '/admin/api/notification-settings' && ['GET', 'PUT'].includes(method)) {
+      if (method === 'PUT') {
+        requireAdmin(actor);
+        return sendJson(response, 200, await notificationSettings.save(await jsonBody(request)));
+      }
+      return sendJson(response, 200, withInheritedMeta(response, notificationSettings.current(), isAdmin));
+    }
+    const userSuggestionsSettings = await suggestionsSettings.forUser(userId);
     if (path === '/admin/api/suggestions/settings' && ['GET', 'PUT'].includes(method))
-      return sendJson(response, 200, method === 'GET' ? suggestionsSettings.current() : await suggestionsSettings.updateSettings(await jsonBody(request, 64 * 1024)));
+      return sendJson(response, 200, method === 'GET' ? userSuggestionsSettings.current() : await userSuggestionsSettings.updateSettings(await jsonBody(request, 64 * 1024)));
     if (path === '/admin/api/suggestions/habits' && method === 'GET')
-      return sendJson(response, 200, suggestions.habitsSummary());
-    if ((path === '/admin/api/suggestions/habits' && method === 'DELETE') || (path === '/admin/api/suggestions/habits/clear' && method === 'POST'))
+      return sendJson(response, 200, suggestions.habitsSummary({ settings: userSuggestionsSettings, agentFilter: isAdmin ? null : (id => canAccessAgent(userId, id)) }));
+    if ((path === '/admin/api/suggestions/habits' && method === 'DELETE') || (path === '/admin/api/suggestions/habits/clear' && method === 'POST')) {
+      requireAdmin(actor);
       return sendJson(response, 200, await suggestions.clearHabits());
+    }
     if (path === '/admin/api/suggestions/phrases' && method === 'GET')
-      return sendJson(response, 200, suggestionsSettings.listPhrases());
+      return sendJson(response, 200, userSuggestionsSettings.listPhrases());
     if (path === '/admin/api/suggestions/phrases' && method === 'POST')
-      return sendJson(response, 201, await suggestionsSettings.addPhrase(await jsonBody(request, 16 * 1024)));
+      return sendJson(response, 201, await userSuggestionsSettings.addPhrase(await jsonBody(request, 16 * 1024)));
     if (path === '/admin/api/suggestions/phrases/reorder' && ['PUT', 'POST'].includes(method))
-      return sendJson(response, 200, await suggestionsSettings.reorderPhrases(await jsonBody(request, 32 * 1024)));
+      return sendJson(response, 200, await userSuggestionsSettings.reorderPhrases(await jsonBody(request, 32 * 1024)));
     const adminPhraseMatch = /^\/admin\/api\/suggestions\/phrases\/([A-Za-z0-9_-]{1,64})$/.exec(path);
     if (adminPhraseMatch && ['PUT', 'PATCH'].includes(method))
-      return sendJson(response, 200, await suggestionsSettings.updatePhrase(adminPhraseMatch[1], await jsonBody(request, 16 * 1024)));
+      return sendJson(response, 200, await userSuggestionsSettings.updatePhrase(adminPhraseMatch[1], await jsonBody(request, 16 * 1024)));
     if (adminPhraseMatch && method === 'DELETE')
-      return sendJson(response, 200, await suggestionsSettings.deletePhrase(adminPhraseMatch[1]));
-    if (path === "/admin/api/push" && ["GET", "PUT"].includes(method))
-      return sendJson(response, 200, method === "GET" ? push.config.publicConfig() : await push.config.save(await jsonBody(request)));
+      return sendJson(response, 200, await userSuggestionsSettings.deletePhrase(adminPhraseMatch[1]));
+    if (path === "/admin/api/push" && ["GET", "PUT"].includes(method)) {
+      if (method === "PUT") {
+        requireAdmin(actor);
+        return sendJson(response, 200, await push.config.save(await jsonBody(request)));
+      }
+      return sendJson(response, 200, withInheritedMeta(response, push.config.publicConfig(), isAdmin));
+    }
     const devicePush = /^\/admin\/api\/devices\/([A-Za-z0-9-]+)\/push(\/test)?$/.exec(path);
     if (devicePush && method === "PUT" && !devicePush[2]) {
+      ensureDeviceOwner(devicePush[1]);
       const body = await jsonBody(request);
       return sendJson(response, 200, body.provider
         ? await push.register(devicePush[1], { push: body })
         : await push.setEnabled(devicePush[1], body.enabled));
     }
     if (devicePush && method === "POST" && devicePush[2]) {
+      ensureDeviceOwner(devicePush[1]);
       limiter.check(`push-test:${devicePush[1]}`, 10);
-      const body = await jsonBody(request); await verifyAgent(body.agentId);
+      const body = await jsonBody(request); await verifyAgent(body.agentId, { userId });
       return sendJson(response, 200, await push.test(devicePush[1], body.agentId));
     }
     if (method === "POST" && path === "/admin/api/notifications/test") {
       const body = await jsonBody(request);
+      if (body.agentId && body.agentId !== "system") {
+        await verifyAgent(body.agentId, { userId });
+      } else {
+        requireAdmin(actor);
+      }
       const { item } = await notifications.publish({
         type: "test",
         agentId: body.agentId,
@@ -955,8 +1154,16 @@ export async function createSelfHostServer(options = {}) {
     }
     if (method === "GET" && path === "/admin/api/notifications")
       return sendJson(response, 200, {
-        items: notifications.list().slice(-100).reverse(),
+        items: notifications
+          .list(null, {
+            filter: (item) => item.agentId === "system" || canAccessAgent(userId, item.agentId),
+          })
+          .slice(-100)
+          .reverse(),
       });
+    if (path === "/admin/api/updates" || path.startsWith("/admin/api/updates/")) {
+      requireAdmin(actor);
+    }
     if (method === "GET" && path === "/admin/api/updates")
       return sendJson(response, 200, updates.adminOverview(origin));
     if (method === "GET" && path === "/admin/api/updates/signing-key")
@@ -1035,11 +1242,19 @@ export async function createSelfHostServer(options = {}) {
     // In-app canvas links need a device credential; public links only need the canvas public.
     // On the web listener a frame is a plain navigation (no x-rokbot-web header), so the
     // signed-in browser's session cookie (HttpOnly, SameSite=Strict) is the credential there.
-    if (await routeCanvas(request, response, path, url, { store: canvasStore, authorize: () => {
-      if (federation.role() !== 'primary') return false;
-      if (web) return Boolean(webClient.browserDevice(request)?.device);
-      try { device(request, false); return true; } catch { return false; }
-    } })) return;
+    if (await routeCanvas(request, response, path, url, {
+      store: canvasStore,
+      authorize: () => {
+        if (federation.role() !== 'primary') return false;
+        if (web) return Boolean(webClient.browserDevice(request)?.device);
+        try { device(request, false); return true; } catch { return false; }
+      },
+      authorizeMeta: (_req, meta) => {
+        if (!meta?.agentId) return true;
+        const dev = web ? webClient.browserDevice(request)?.device : (() => { try { return device(request, false); } catch { return null; } })();
+        return Boolean(dev && canAccessAgent(dev.userId, meta.agentId));
+      },
+    })) return;
     if (web) {
       check(origin !== mainOrigin, 403, "网页版需要与管理页不同的地址");
       if (await webRoute(request, response, path, url, origin, mainOrigin)) return;
@@ -1155,7 +1370,7 @@ export async function createSelfHostServer(options = {}) {
       limiter.check(`speech-synthesis:${found.id}`, 30);
       connections.track(found.id, response);
       return audioSpeech.route(request, response, { json: path === SPEECH_RPC_PATH,
-        resolveAgent: agentId => verifyAgent(agentId, { includeProfile: true }) });
+        resolveAgent: agentId => verifyAgent(agentId, { includeProfile: true, userId: found.userId }) });
     }
     if (path === AVATAR_IMAGE_LOCAL_PATH || path === AVATAR_IMAGE_RPC_PATH) {
       // Bot avatar page > Generate. The RPC path also answers clients whose interceptor forwards
@@ -1168,7 +1383,7 @@ export async function createSelfHostServer(options = {}) {
     if (request.method === 'POST' && path === '/local/voice/session') {
       const found = device(request, web); limiter.check(`voice-session:${found.id}`, 10);
       const { agentId, audioProcessing } = await jsonBody(request, 2048);
-      return sendJson(response, 200, voice.issue(found.id, await verifyAgent(agentId, { includeProfile: true }), origin, audioProcessing));
+      return sendJson(response, 200, voice.issue(found.id, await verifyAgent(agentId, { includeProfile: true, userId: found.userId }), origin, audioProcessing));
     }
     if (request.method === 'GET' && path === '/local/voice/status') {
       device(request, web);
@@ -1194,6 +1409,9 @@ export async function createSelfHostServer(options = {}) {
     }
     if (path === "/local/connectors" || path.startsWith("/local/connectors/")) {
       const found = device(request, web);
+      if (request.method !== "GET") {
+        check(found.role !== "member", 403, "仅管理员可修改上级后台配置");
+      }
       return sendJson(response, 200, await connectors.route("local", request.method, path,
         request.method === "GET" ? {} : await jsonBody(request, 512 * 1024), webhookOrigin(request, mainOrigin),
         { kind: "device", id: found.id }));
@@ -1203,7 +1421,8 @@ export async function createSelfHostServer(options = {}) {
       check(request.method === 'POST' && mobileAppIntentMethods.has(intentMethod), 404, 'App Intent method not found');
       limiter.check(`app-intents:${found.id}`, 120);
       return sendJson(response, 200, await mobileAppIntentRpc(internalHostClient(hostUrl, internalToken), intentMethod,
-        await jsonBody(request, intentMethod === 'UpdateGrokBotAgent' ? 4 * 1024 * 1024 : 512 * 1024, { allowEmpty: true })));
+        await jsonBody(request, intentMethod === 'UpdateGrokBotAgent' ? 4 * 1024 * 1024 : 512 * 1024, { allowEmpty: true }),
+        { canAccessAgent: (id) => canAccessAgent(found.userId, id) }));
     }
     if (PROFILE_RPC_PATHS.includes(path)) {
       // Account avatar (avatar page Done + every screen's round avatar): these two RPCs used to 404,
@@ -1211,6 +1430,7 @@ export async function createSelfHostServer(options = {}) {
       const found = device(request, web);
       limiter.check(`profile-photo:${found.id}`, 20);
       connections.track(found.id, response);
+      request.rokbotUserId = found.userId;
       return userProfilePhoto.route(request, response);
     }
     if (localPreferenceRpcPaths.has(path)) {
@@ -1224,6 +1444,14 @@ export async function createSelfHostServer(options = {}) {
     if (path.startsWith("/local/mobile-rpc/")) {
       const found = device(request, web), method = path.slice("/local/mobile-rpc/".length);
       check(request.method === "POST" && mobileConnectorMethods.has(method), 404, "连接应用接口不存在");
+      const readOnlyMobileMethods = new Set([
+        "ListMarketplaces", "GetPluginDetails", "ListMarketplacePlugins", "ListPrivateMarketplacePlugins",
+        "GetEffectiveUserPlugins", "GetAvailableMcpServers", "ListSandMcpTools", "CheckHttpMcpStatus",
+        "GetGrokBotMcpToolPermissions", "ListPublicGrokBotMarketplaceListings", "GetTeamPluginPopularity",
+      ]);
+      if (!readOnlyMobileMethods.has(method)) {
+        check(found.role !== "member", 403, "仅管理员可修改上级后台配置");
+      }
       return sendJson(response, 200, await connectors.mobile(method,
         // The original client omits the body for parameterless RPC methods.
         await jsonBody(request, 512 * 1024, { allowEmpty: true }), webhookOrigin(request, mainOrigin), { kind: "device", id: found.id }));
@@ -1277,6 +1505,8 @@ export async function createSelfHostServer(options = {}) {
         deviceId: found.id,
         deviceName: found.name,
         platform: found.platform,
+        userId: found.userId,
+        role: found.role,
       });
     }
     if (request.method === "GET" && path === "/local/status") {
@@ -1294,12 +1524,14 @@ export async function createSelfHostServer(options = {}) {
         needsModel: summary.needsModel,
         canConfigureModel: canDeviceConfigureModel(found),
         pairedWith: found.pairedWith ?? null,
+        userId: found.userId,
+        role: found.role,
         hostVersion,
         defaultMachineId: resolveDefaultMachineId(),
         deviceId: found.id,
         deviceName: found.name,
         platform: found.platform,
-        hostName: profile.current().hostName,
+        hostName: profile.current(found.userId).hostName,
         reload,
       });
     }
@@ -1350,38 +1582,44 @@ export async function createSelfHostServer(options = {}) {
     if (["GET", "PUT"].includes(request.method) && path === "/local/suggestions/settings") {
       const found = device(request, web);
       limiter.check(`suggestions-settings:${found.id}`, 60);
+      const userSuggestionsSettings = await suggestionsSettings.forUser(found.userId);
       return sendJson(
         response,
         200,
         request.method === "GET"
-          ? suggestionsSettings.current()
-          : await suggestionsSettings.updateSettings(await jsonBody(request, 64 * 1024)),
+          ? userSuggestionsSettings.current()
+          : await userSuggestionsSettings.updateSettings(await jsonBody(request, 64 * 1024)),
       );
     }
     if (path === "/local/suggestions/phrases" && request.method === "GET") {
-      device(request, web);
-      return sendJson(response, 200, suggestionsSettings.listPhrases());
+      const found = device(request, web);
+      const userSuggestionsSettings = await suggestionsSettings.forUser(found.userId);
+      return sendJson(response, 200, userSuggestionsSettings.listPhrases());
     }
     if (path === "/local/suggestions/phrases" && request.method === "POST") {
       const found = device(request, web);
       limiter.check(`suggestions-phrases:${found.id}`, 60);
-      return sendJson(response, 201, await suggestionsSettings.addPhrase(await jsonBody(request, 16 * 1024)));
+      const userSuggestionsSettings = await suggestionsSettings.forUser(found.userId);
+      return sendJson(response, 201, await userSuggestionsSettings.addPhrase(await jsonBody(request, 16 * 1024)));
     }
     if (path === "/local/suggestions/phrases/reorder" && ["PUT", "POST"].includes(request.method)) {
       const found = device(request, web);
       limiter.check(`suggestions-phrases:${found.id}`, 60);
-      return sendJson(response, 200, await suggestionsSettings.reorderPhrases(await jsonBody(request, 32 * 1024)));
+      const userSuggestionsSettings = await suggestionsSettings.forUser(found.userId);
+      return sendJson(response, 200, await userSuggestionsSettings.reorderPhrases(await jsonBody(request, 32 * 1024)));
     }
     const localPhraseMatch = /^\/local\/suggestions\/phrases\/([A-Za-z0-9_-]{1,64})$/.exec(path);
     if (localPhraseMatch && ["PUT", "PATCH"].includes(request.method)) {
       const found = device(request, web);
       limiter.check(`suggestions-phrases:${found.id}`, 60);
-      return sendJson(response, 200, await suggestionsSettings.updatePhrase(localPhraseMatch[1], await jsonBody(request, 16 * 1024)));
+      const userSuggestionsSettings = await suggestionsSettings.forUser(found.userId);
+      return sendJson(response, 200, await userSuggestionsSettings.updatePhrase(localPhraseMatch[1], await jsonBody(request, 16 * 1024)));
     }
     if (localPhraseMatch && request.method === "DELETE") {
       const found = device(request, web);
       limiter.check(`suggestions-phrases:${found.id}`, 60);
-      return sendJson(response, 200, await suggestionsSettings.deletePhrase(localPhraseMatch[1]));
+      const userSuggestionsSettings = await suggestionsSettings.forUser(found.userId);
+      return sendJson(response, 200, await userSuggestionsSettings.deletePhrase(localPhraseMatch[1]));
     }
     if (request.method === "POST" && path === "/local/suggestions/feedback") {
       // A tapped suggestion or a dismissed strip: kept on this Host to rank this Bot's suggestions.
@@ -1390,20 +1628,28 @@ export async function createSelfHostServer(options = {}) {
       const body = await jsonBody(request, 16 * 1024, { allowEmpty: true });
       const rawAgentId = typeof body?.agentId === "string" ? body.agentId.trim() : "";
       check(/^[A-Za-z0-9_-]{1,128}$/.test(rawAgentId), 400, "Bot ID 无效");
+      check(canAccessAgent(found.userId, rawAgentId), 404, "Bot 不存在");
+      const userSuggestionsSettings = await suggestionsSettings.forUser(found.userId);
       return sendJson(response, 200, await suggestions.feedback({
         agentId: rawAgentId,
         action: typeof body?.action === "string" ? body.action : "",
         text: typeof body?.text === "string" ? body.text : "",
         shown: Array.isArray(body?.shown) ? body.shown : [],
+        settings: userSuggestionsSettings,
       }));
     }
     if (path === "/local/suggestions/habits" && request.method === "GET") {
-      device(request, web);
-      return sendJson(response, 200, suggestions.habitsSummary());
+      const found = device(request, web);
+      const userSuggestionsSettings = await suggestionsSettings.forUser(found.userId);
+      return sendJson(response, 200, suggestions.habitsSummary({
+        settings: userSuggestionsSettings,
+        agentFilter: found.role === "admin" ? null : (id) => canAccessAgent(found.userId, id),
+      }));
     }
     if ((path === "/local/suggestions/habits" && request.method === "DELETE")
       || (path === "/local/suggestions/habits/clear" && request.method === "POST")) {
       const found = device(request, web);
+      check(found.role === "admin", 403, "仅管理员可清空全局输入习惯");
       limiter.check(`suggestions-habits:${found.id}`, 20);
       return sendJson(response, 200, await suggestions.clearHabits());
     }
@@ -1412,8 +1658,12 @@ export async function createSelfHostServer(options = {}) {
       limiter.check(`suggestions-complete:${found.id}`, 240);
       const body = await jsonBody(request, 32 * 1024, { allowEmpty: true });
       const rawAgentId = typeof body?.agentId === "string" ? body.agentId.trim() : "";
-      if (rawAgentId) check(/^[A-Za-z0-9_-]{1,128}$/.test(rawAgentId), 400, "Bot ID 无效");
+      if (rawAgentId) {
+        check(/^[A-Za-z0-9_-]{1,128}$/.test(rawAgentId), 400, "Bot ID 无效");
+        check(canAccessAgent(found.userId, rawAgentId), 404, "Bot 不存在");
+      }
       check(body?.text === undefined || typeof body.text === "string", 400, "补全内容无效");
+      const userSuggestionsSettings = await suggestionsSettings.forUser(found.userId);
       // A newer keystroke closes this request on the client: stop the model call too.
       const abort = new AbortController();
       const cancel = () => { if (!response.writableEnded) abort.abort(new Error("Completion request cancelled")); };
@@ -1426,6 +1676,7 @@ export async function createSelfHostServer(options = {}) {
         text: typeof body?.text === "string" ? body.text.slice(0, 4000) : "",
         recentMessages: Array.isArray(body?.recentMessages) ? body.recentMessages.slice(-8) : undefined,
         signal: abort.signal,
+        settings: userSuggestionsSettings,
       });
       if (abort.signal.aborted || response.destroyed) return;
       return sendJson(response, 200, result);
@@ -1435,13 +1686,17 @@ export async function createSelfHostServer(options = {}) {
       limiter.check(`suggestions:${found.id}`, 60);
       const body = await jsonBody(request, 32 * 1024, { allowEmpty: true });
       const rawAgentId = typeof body?.agentId === "string" ? body.agentId.trim() : "";
-      if (rawAgentId) check(/^[A-Za-z0-9_-]{1,128}$/.test(rawAgentId), 400, "Bot ID 无效");
+      if (rawAgentId) {
+        check(/^[A-Za-z0-9_-]{1,128}$/.test(rawAgentId), 400, "Bot ID 无效");
+        check(canAccessAgent(found.userId, rawAgentId), 404, "Bot 不存在");
+      }
       const agentId = rawAgentId;
       const lastEntryId = typeof body?.lastEntryId === "string" ? body.lastEntryId.slice(0, 128) : "";
       const locale = typeof body?.locale === "string" ? body.locale.slice(0, 32) : "";
       const recentMessages = Array.isArray(body?.recentMessages) ? body.recentMessages.slice(-8) : undefined;
       // Echoed back so a client can drop a late answer to an older request.
       const requestId = typeof body?.requestId === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(body.requestId) ? body.requestId : "";
+      const userSuggestionsSettings = await suggestionsSettings.forUser(found.userId);
       if (body?.prefetch === true) {
         // Entering a chat: generate in the background; the request on focus hits the cache.
         const accepted = suggestions.prefetch({ agentId, locale });
@@ -1455,6 +1710,7 @@ export async function createSelfHostServer(options = {}) {
         // The composer's reply quotes (what the next message replies to): context only.
         quotes: Array.isArray(body?.quotes) ? body.quotes.slice(0, 3) : undefined,
         force: body?.force === true,
+        settings: userSuggestionsSettings,
       }), requestId });
     }
     if (["GET", "PUT"].includes(request.method) && path === "/local/device") {
@@ -1503,7 +1759,7 @@ export async function createSelfHostServer(options = {}) {
       const found = device(request);
       limiter.check(`local-push-test:${found.id}`, 10);
       const body = await jsonBody(request);
-      if (body.agentId) await verifyAgent(body.agentId);
+      if (body.agentId) await verifyAgent(body.agentId, { userId: found.userId });
       return sendJson(response, 200, await push.test(found.id, body.agentId || "rokbot-test", { bypassForeground: body.bypassForeground !== false }));
     }
     if (path === "/local/device/revoke") {
@@ -1527,19 +1783,19 @@ export async function createSelfHostServer(options = {}) {
       if (await speedTest.handle(request, response, path, url, found.id)) return;
     }
     if (request.method === "GET" && path === "/local/usage") {
-      device(request, web);
-      return sendJson(response, 200, await usage(url));
+      const found = device(request, web);
+      return sendJson(response, 200, await usage(url, { userId: found.userId, isAdmin: found.role === "admin" }));
     }
     if (request.method === "GET" && path === "/local/usage/report") {
-      device(request, web);
-      return sendJson(response, 200, await usageReportFor(url));
+      const found = device(request, web);
+      return sendJson(response, 200, await usageReportFor(url, { userId: found.userId, isAdmin: found.role === "admin" }));
     }
     if (["GET", "PUT"].includes(request.method) && path === "/local/profile") {
       const found = device(request, web);
       connections.track(found.id, response);
-      if (request.method === "GET") return sendJson(response, 200, profile.current());
+      if (request.method === "GET") return sendJson(response, 200, await profile.currentAsync(found.userId, auth.user(found.userId)?.displayName));
       const input = await jsonBody(request, 3 * 1024 * 1024);
-      const before = profile.current();
+      const before = await profile.currentAsync(found.userId, auth.user(found.userId)?.displayName);
       // Bump avatarVersion only for a real avatar change: desktop/Web PUT the whole profile every
       // time, so a version that moved anyway would invalidate every screen's avatar cache.
       const version = input.avatarDataUrl === (before.avatarDataUrl ?? null)
@@ -1547,21 +1803,22 @@ export async function createSelfHostServer(options = {}) {
       // Desktop and Web PUT the whole profile back when they edit the name, so an unchanged avatar
       // keeps its version; only a real change makes every screen refetch.
       const avatarVersion = version === undefined ? (before.avatarVersion ?? 0) : version;
-      const value = await profile.save(input, { extra: { avatarVersion } });
+      const value = await profile.save(input, { userId: found.userId, extra: { avatarVersion } });
       return sendJson(response, 200, value);
     }
     if (request.method === "GET" && path === "/local/profile/avatar") {
       // Image URL behind GetGrokBotUserProfile's selfie.imageUrl (the same avatar profile.current() has).
       const found = device(request, web);
       connections.track(found.id, response);
-      return userProfilePhoto.serveAvatar(response);
+      return userProfilePhoto.serveAvatar(response, { userId: found.userId });
     }
     if (request.method === "GET" && path === "/local/files/content") {
       const found = device(request, web);
       connections.track(found.id, response);
       const agentId = url.searchParams.get("agentId");
-      await verifyAgent(agentId);
-      const file = await library.content({
+      await verifyAgent(agentId, { userId: found.userId });
+      const userLib = await library.forUser(found.userId);
+      const file = await userLib.content({
         agentId,
         name: url.searchParams.get("name"),
       });
@@ -1579,7 +1836,8 @@ export async function createSelfHostServer(options = {}) {
       return response.end(file.bytes);
     }
     if (await routeCanvasApi(request, response, path, url, { store: canvasStore, origin,
-      device: req => device(req, web), publicOrigin: async () => configuredCanvasOrigin() ?? mainOrigin })) return;
+      device: req => device(req, web), publicOrigin: async () => configuredCanvasOrigin() ?? mainOrigin,
+      authorizeAgent: (agentId, dev) => canAccessAgent(dev.userId, agentId) })) return;
     if (
       path === "/local/files" &&
       ["GET", "POST", "DELETE"].includes(request.method)
@@ -1590,12 +1848,13 @@ export async function createSelfHostServer(options = {}) {
         request.method === "GET"
           ? { agentId: url.searchParams.get("agentId") }
           : await jsonBody(request, 29 * 1024 * 1024);
-      await verifyAgent(body.agentId);
+      await verifyAgent(body.agentId, { userId: found.userId });
+      const userLib = await library.forUser(found.userId);
       if (request.method === "GET")
-        return sendJson(response, 200, await library.list(body.agentId));
+        return sendJson(response, 200, await userLib.list(body.agentId));
       if (request.method === "POST")
-        return sendJson(response, 200, await library.upload(body));
-      await library.remove(body);
+        return sendJson(response, 200, await userLib.upload(body));
+      await userLib.remove(body);
       return sendJson(response, 200, { ok: true });
     }
     if (request.method === "POST" && path === "/connect/attachment") {
@@ -1605,7 +1864,9 @@ export async function createSelfHostServer(options = {}) {
       return sendJson(
         response,
         200,
-        await attachmentDataUrl(body.url, hostDataDir, attachmentUrlRoot),
+        await attachmentDataUrl(body.url, hostDataDir, attachmentUrlRoot, {
+          authorizeAgent: (agentId) => canAccessAgent(found.userId, agentId),
+        }),
       );
     }
     if (
@@ -1614,17 +1875,19 @@ export async function createSelfHostServer(options = {}) {
     ) {
       const found = device(request, web);
       connections.track(found.id, response);
+      const filter = (item) => item?.agentId === "system" || canAccessAgent(found.userId, item?.agentId);
       if (path.endsWith("/events")) {
         if (["ios", "android"].includes(found.platform) && request.headers["x-rokbot-foreground"] === "1")
           push.trackForegroundStream(found.id, response);
-        return notifications.subscribe(request, response);
+        return notifications.subscribe(request, response, { filter });
       }
       return sendJson(response, 200, {
-        items: notifications.list(url.searchParams.get("after")),
+        items: notifications.list(url.searchParams.get("after"), { filter }),
       });
     }
     if (path === '/local/migrate' || path.startsWith('/local/migrate/')) {
       const found = device(request, web);
+      check(found.role === "admin", 403, "仅管理员可执行迁移操作");
       connections.track(found.id, response);
       if (await migrateDevice(request, response, path, migration, { url, baseUrl: canonical ?? mainOrigin })) return;
     }
@@ -1661,41 +1924,129 @@ export async function createSelfHostServer(options = {}) {
       (request.method === "GET" && path === "/events")
     ) {
       const found = device(request, web);
+      const userId = found.userId;
       connections.track(found.id, response);
       check(!['/api/importLocalSharedBot', '/api/localApplicationRpc', '/api/importLocalMigrationBot', '/api/importLocalMigrationUserMemory'].includes(path), 403, 'Administrator operation');
-      if (taskControlMethods.has(path.slice('/api/'.length))) {
-        const method = path.slice('/api/'.length), input = await jsonBody(request, 64000);
-        const remote = await federation.control(method, input);
-        return sendJson(response, 200, remote ? { accepted: true } : await internalHostClient(hostUrl, internalToken)(method, input));
+
+      if (request.method === "GET" && path === "/events") {
+        return proxyHttp(request, response, {
+          target: hostUrl,
+          path: `${path}${url.search}`,
+          token: internalToken,
+          rewrite: (value) => {
+            const rewritten = rewriteSharingUrls(tickets.rewrite(value, found.id, origin), mainOrigin);
+            if (!rewritten || typeof rewritten !== "object") return rewritten;
+            if (Array.isArray(rewritten.agents)) {
+              rewritten.agents = rewritten.agents.filter((a) => a?.id && canAccessAgent(userId, a.id));
+            }
+            const aid =
+              rewritten.agentId ??
+              rewritten.agent?.id ??
+              rewritten.payload?.agentId ??
+              (rewritten.type === "agent" ? rewritten.id : null);
+            if (typeof aid === "string" && aid && !canAccessAgent(userId, aid)) {
+              return null;
+            }
+            return rewritten;
+          },
+        });
       }
-      if (connectorApiMethods.has(path.slice("/api/".length)))
-        return sendJson(response, 200, await connectors.original(path.slice("/api/".length),
-          await jsonBody(request, 512 * 1024), webhookOrigin(request, mainOrigin), { kind: "device", id: found.id }));
-      if (clientCompatMethods.has(path.slice("/api/".length))) {
-        const method = path.slice("/api/".length);
-        const input = await jsonBody(request, 128 * 1024, { allowEmpty: true });
-        return sendJson(response, 200, await handleClientCompatRpc(method, input, internalHostClient(hostUrl, internalToken)));
+
+      const rpcMethod = path.slice("/api/".length);
+      if (rpcMethod === "setHostSettings") {
+        check(found.role === "admin", 403, "仅管理员可修改上级后台配置");
       }
-      if (path === "/api/deleteAgents")
+
+      const readJsonRaw = async (limit) => {
+        check(
+          String(request.headers["content-type"] ?? "").split(";")[0].trim() === "application/json",
+          415,
+          "请发送 JSON 格式",
+        );
+        let size = 0;
+        const chunks = [];
+        for await (const chunk of request) {
+          size += chunk.length;
+          check(size <= limit, 413, "请求内容过大");
+          chunks.push(chunk);
+        }
+        const raw = Buffer.concat(chunks);
+        return { raw, input: parseJsonBody(raw, { allowEmpty: true }) };
+      };
+
+      const bodyLimit =
+        rpcMethod === "uploadAttachment" || rpcMethod === "uploadAttachmentChunk"
+          ? UPLOAD_ATTACHMENT_JSON_LIMIT
+          : 36 * 1024 * 1024;
+      const { raw, input } = await readJsonRaw(bodyLimit);
+
+      const assertOwnedAgents = (ids) => {
+        for (const aid of ids) {
+          check(typeof aid === "string" && VALID_OWNER_AGENT_ID_RE.test(aid), 400, "Bot ID 无效");
+          check(canAccessAgent(userId, aid), 404, "Bot 不存在");
+        }
+      };
+
+      if (taskControlMethods.has(rpcMethod)) {
+        for (const key of ["agentId", "id"]) {
+          if (typeof input?.[key] === "string" && input[key]) {
+            if (key === "agentId" || tenants.ownerOf(input[key]) || !input.agentId) {
+              assertOwnedAgents([input[key]]);
+            }
+          }
+        }
+        const remote = await federation.control(rpcMethod, input);
+        return sendJson(response, 200, remote ? { accepted: true } : await internalHostClient(hostUrl, internalToken)(rpcMethod, input));
+      }
+
+      if (connectorApiMethods.has(rpcMethod)) {
+        const readOnlyConnectorMethods = new Set([
+          "getMcpState", "getMcpCatalog", "getEffectiveMcpPlugins", "getMcpPluginLogo", "listMcpServerTools",
+        ]);
+        if (!readOnlyConnectorMethods.has(rpcMethod)) {
+          check(found.role === "admin", 403, "仅管理员可修改上级后台配置");
+        }
+        return sendJson(response, 200, await connectors.original(rpcMethod, input, webhookOrigin(request, mainOrigin), { kind: "device", id: found.id }));
+      }
+
+      if (clientCompatMethods.has(rpcMethod)) {
+        return sendJson(
+          response,
+          200,
+          await handleClientCompatRpc(rpcMethod, input, internalHostClient(hostUrl, internalToken), {
+            canAccessAgent: (id) => canAccessAgent(userId, id),
+          }),
+        );
+      }
+
+      if (path === "/api/deleteAgents") {
+        const userLib = await library.forUser(userId);
         return deleteAgentsWithLibrary(request, response, {
           hostUrl,
           internalToken,
-          library,
+          library: userLib,
           automationWebhooks,
+          body: input,
+          authorizeAgent: (id) => canAccessAgent(userId, id),
+          onDeleted: (ids) => tenants.removeAgents(ids),
         });
+      }
+
       if (path === '/api/getAutomationWebhookCredential') {
-        const input = await jsonBody(request, 64000);
         return sendJson(response, 200, await resolveAutomationWebhookCredential({
           automationWebhooks,
           agentId: input?.id,
           localId: input?.automationId,
-          verifyAgent,
+          verifyAgent: (agentId) => verifyAgent(agentId, { userId }),
           hostCall: internalHostClient(hostUrl, internalToken),
           origin: webhookOrigin(request, mainOrigin),
         }));
       }
+
       if (path === "/api/uploadAttachment") {
-        const input = await jsonBody(request, UPLOAD_ATTACHMENT_JSON_LIMIT);
+        validateAgentId(input?.agentId);
+        validateAttachmentFilename(input?.filename);
+        check(canAccessAgent(userId, input.agentId), 404, "Bot 不存在");
         const result = await uploadAttachmentViaChunks(
           input,
           internalHostClient(hostUrl, internalToken),
@@ -1706,10 +2057,67 @@ export async function createSelfHostServer(options = {}) {
           rewriteSharingUrls(tickets.rewrite(result, found.id, origin), mainOrigin),
         );
       }
+
+      if (path === "/api/uploadAttachmentChunk") {
+        validateAgentId(input?.agentId);
+        validateAttachmentFilename(input?.filename);
+        check(canAccessAgent(userId, input.agentId), 404, "Bot 不存在");
+      }
+
+      if (rpcMethod === "listAgents") {
+        const result = await internalHostClient(hostUrl, internalToken)("listAgents", input);
+        if (Array.isArray(result)) {
+          const filtered = result.filter((item) => item?.id && canAccessAgent(userId, item.id));
+          return sendJson(response, 200, rewriteSharingUrls(tickets.rewrite(filtered, found.id, origin), mainOrigin));
+        }
+        return sendJson(response, 200, rewriteSharingUrls(tickets.rewrite(result, found.id, origin), mainOrigin));
+      }
+
+      if (["createAgent", "createGroup", "duplicateAgent"].includes(rpcMethod)) {
+        if (rpcMethod === "duplicateAgent") {
+          const srcId = input?.id ?? input?.agentId ?? input?.sourceAgentId;
+          if (srcId !== undefined) assertOwnedAgents([srcId]);
+        }
+        if (rpcMethod === "createGroup") {
+          for (const key of ["memberIds", "agentIds"]) {
+            if (Array.isArray(input?.[key])) assertOwnedAgents(input[key]);
+          }
+        }
+        const created = await internalHostClient(hostUrl, internalToken)(rpcMethod, input);
+        const createdId = created?.id ?? created?.agent?.id ?? created?.agentId;
+        if (typeof createdId === "string" && VALID_OWNER_AGENT_ID_RE.test(createdId)) {
+          await tenants.assignAgentOwner(createdId, userId, found.tenantId);
+        }
+        return sendJson(response, 200, rewriteSharingUrls(tickets.rewrite(created, found.id, origin), mainOrigin));
+      }
+
+      const referencedAgents = [];
+      for (const field of ["agentId", "sourceAgentId", "targetAgentId"]) {
+        if (typeof input?.[field] === "string" && input[field]) referencedAgents.push(input[field]);
+      }
+      for (const field of ["agentIds", "memberIds"]) {
+        if (Array.isArray(input?.[field])) referencedAgents.push(...input[field]);
+      }
+      if (Array.isArray(input?.ids) && (rpcMethod.includes("Agent") || input.ids.some((id) => tenants.ownerOf(id)))) {
+        referencedAgents.push(...input.ids);
+      }
+      if (
+        typeof input?.id === "string" &&
+        input.id &&
+        !input.agentId &&
+        (/(?:Agent|Group)/.test(rpcMethod) || Boolean(tenants.ownerOf(input.id)))
+      ) {
+        referencedAgents.push(input.id);
+      }
+      if (referencedAgents.length > 0) {
+        assertOwnedAgents(referencedAgents);
+      }
+
       return proxyHttp(request, response, {
         target: hostUrl,
         path: `${path}${url.search}`,
         token: internalToken,
+        body: raw,
         rewrite: (value) => rewriteSharingUrls(tickets.rewrite(value, found.id, origin), mainOrigin),
         // Every listAgents caller renders the picker/notifications from id/name/title only and draws
         // an initial when avatarDataUrl is null (group-create.cjs); the full inline avatars are ~500KB
@@ -1788,6 +2196,7 @@ export async function createSelfHostServer(options = {}) {
     server,
     webServer,
     auth,
+    tenants,
     models,
     modelSettings,
     updates,
@@ -1863,15 +2272,15 @@ export async function createSelfHostServer(options = {}) {
       await Promise.all([
         canvasLinks.pending,
         auth.store.tail,
+        tenants.store.tail,
         models.tail,
         modelSettings.store.tail,
         updates.store.tail,
         notifications.store.tail,
         notificationSettings.store.tail,
-        suggestionsSettings.store.tail,
-        library.tail,
-        library.index.tail,
-        profile.store.tail,
+        suggestionsSettings.flush(),
+        library.flush(),
+        profile.flush(),
         harness.store.tail,
         autoCompactionSettings.store.tail,
         prompts.store.tail,

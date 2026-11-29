@@ -23,9 +23,9 @@ export const CANVAS_API_PATH_RE = /^\/local\/canvases(?:\/[0-9a-f-]{36}(?:\/(?:v
  * (throws HttpError 401), `origin` is the caller's origin, `publicOrigin()` resolves where public
  * links point (ROKBOT_PUBLIC_URL, else the main listener the caller reached).
  */
-export async function routeCanvasApi(request, response, path, url, { store, device, origin, publicOrigin, onChange = () => {} }) {
+export async function routeCanvasApi(request, response, path, url, { store, device, origin, publicOrigin, authorizeAgent = null, onChange = () => {} }) {
   if (path !== "/local/canvases" && !path.startsWith("/local/canvases/")) return false;
-  device(request);
+  const found = device(request);
   const method = request.method;
   const view = async (meta) => {
     const viewed = canvasView(meta, origin);
@@ -36,6 +36,7 @@ export async function routeCanvasApi(request, response, path, url, { store, devi
     check(method === "GET", 405, "不支持的请求方法");
     const agentId = url.searchParams.get("agentId");
     check(typeof agentId === "string" && AGENT_RE.test(agentId), 400, "Bot ID 无效");
+    if (authorizeAgent) check(await authorizeAgent(agentId, found), 404, "画布不存在");
     const metas = await store.list({ agentId });
     const canvases = [];
     for (const meta of metas) canvases.push(await view(meta));
@@ -46,6 +47,9 @@ export async function routeCanvasApi(request, response, path, url, { store, devi
   const [, canvasId, action] = match;
   const current = await store.readMeta(canvasId);
   check(current, 404, "画布不存在");
+  if (authorizeAgent && current.agentId) {
+    check(await authorizeAgent(current.agentId, found), 404, "画布不存在");
+  }
   if (!action && method === "GET") return sendJson(response, 200, { canvas: await view(current) }), true;
   if (!action && method === "DELETE") {
     await store.remove(canvasId);

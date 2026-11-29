@@ -71,19 +71,21 @@ function sendArguments(args) {
 }
 
 /** Adapt native App Intents to the same durable send pipeline used by the chat UI. */
-export async function mobileAppIntentRpc(hostCall, method, args) {
+export async function mobileAppIntentRpc(hostCall, method, args, { canAccessAgent = null } = {}) {
   check(mobileAppIntentMethods.has(method), 404, 'App Intent method not found');
+  const allowed = row => visible(row) && (!canAccessAgent || canAccessAgent(row.id));
   if (method === 'ListGrokBotAgents') {
     const rows = await hostCall('listAgents', {});
     check(Array.isArray(rows), 502, 'Invalid Host Bot list');
-    return { agents: rows.filter(visible).map(listAgent), slackConnections: [] };
+    return { agents: rows.filter(allowed).map(listAgent), slackConnections: [] };
   }
   if (method === 'UpdateGrokBotAgent') {
     const id = typeof args?.id === 'string' ? args.id.trim() : '';
     check(id.length > 0 && id.length <= 256, 400, 'Invalid Bot ID');
+    if (canAccessAgent) check(canAccessAgent(id), 404, 'Bot not found');
     const rows = await hostCall('listAgents', {});
     check(Array.isArray(rows), 502, 'Invalid Host Bot list');
-    check(rows.some(row => visible(row) && row.id === id), 404, 'Bot not found');
+    check(rows.some(row => allowed(row) && row.id === id), 404, 'Bot not found');
     const profile = {};
     for (const field of ['name', 'description', 'title', 'avatarShape', 'avatarColor']) {
       if (typeof args[field] === 'string') profile[field] = args[field];
@@ -105,12 +107,13 @@ export async function mobileAppIntentRpc(hostCall, method, args) {
     return { agent: listAgent(updated) };
   }
   const identity = messageIdentity(args);
+  if (canAccessAgent) check(canAccessAgent(identity.agentId), 404, 'Bot not found');
   if (method === 'GetGrokBotSendStatus')
     return acceptanceReply(await hostCall('promptAcceptanceStatus', identity), identity.agentId);
 
   const body = sendArguments(args), rows = await hostCall('listAgents', {});
   check(Array.isArray(rows), 502, 'Invalid Host Bot list');
-  check(rows.some(row => visible(row) && row.id === identity.agentId), 404, 'Bot not found');
+  check(rows.some(row => allowed(row) && row.id === identity.agentId), 404, 'Bot not found');
   const before = await hostCall('promptAcceptanceStatus', identity);
   // Always let sendPrompt validate the input digest, including when a nonce was
   // previously accepted. Its durable ledger also coalesces concurrent retries.

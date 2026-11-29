@@ -68,11 +68,15 @@ export function createWebRoutes({ viewers = {},
 
     if (method === 'GET' && path === '/web/api/session') {
       const signedIn = webClient.browserDevice(request), status = webClient.status();
+      const user = signedIn?.device?.userId ? auth.user(signedIn.device.userId) : null;
       return sendJson(response, 200, {
         available: status.available,
         rendererVersion: status.rendererVersion,
         paired: Boolean(signedIn),
         deviceName: signedIn?.device.name ?? null,
+        userId: signedIn?.device.userId ?? null,
+        username: user?.username ?? null,
+        role: signedIn?.device.role ?? null,
         secure: origin.startsWith('https:'),
       });
     }
@@ -82,17 +86,18 @@ export function createWebRoutes({ viewers = {},
       check(webClient.available, 404, '网页版未启用');
       limiter.check(`pair:${request.socket.remoteAddress}`, 6);
       limiter.check('pair:global', 60);
-      const { pairingKey, password, deviceName, clientDeviceId } = await jsonBody(request);
+      const { pairingKey, password, username, deviceName, clientDeviceId } = await jsonBody(request);
       const pairInput = { deviceName, clientDeviceId };
       if (pairingKey !== undefined && pairingKey !== null) pairInput.pairingKey = pairingKey;
       if (password !== undefined && password !== null) pairInput.password = password;
+      if (username !== undefined && username !== null) pairInput.username = username;
       const previous = webClient.browserDevice(request);
       const result = await auth.pair(pairInput, { web: true });
       // Signing in again replaces this browser's earlier device instead of leaving it behind.
       if (previous && previous.device.id !== result.deviceId) await revokeDevice(previous.device.id);
       if (cleanupPairedResult) await cleanupPairedResult(result);
       response.setHeader('set-cookie', webClient.sessionCookie(result.token, origin));
-      return sendJson(response, 201, { ok: true, deviceId: result.deviceId });
+      return sendJson(response, 201, { ok: true, deviceId: result.deviceId, userId: result.userId });
     }
     if (method === 'POST' && path === '/web/api/ticket') {
       // "Open in this browser" on the admin page: its one-time ticket instead of a pairing code.
@@ -100,13 +105,17 @@ export function createWebRoutes({ viewers = {},
       fromPage();
       check(webClient.available, 404, '网页版未启用');
       limiter.check(`web-ticket:${request.socket.remoteAddress}`, 10);
-      const { deviceName, clientDeviceId } = webClient.redeemTicket((await jsonBody(request)).ticket);
-      // A browser that is already signed in keeps its device instead of gaining another.
-      if (webClient.browserDevice(request)) return sendJson(response, 200, { ok: true });
-      const result = await auth.addWebDevice(deviceName, { clientDeviceId });
+      const { deviceName, clientDeviceId, userId = 'default' } = webClient.redeemTicket((await jsonBody(request)).ticket);
+      const existing = webClient.browserDevice(request);
+      // A browser already signed in as the same user keeps its device; switching user replaces it.
+      if (existing && (existing.device.userId ?? 'default') === (userId ?? 'default')) {
+        return sendJson(response, 200, { ok: true, userId: existing.device.userId });
+      }
+      if (existing) await revokeDevice(existing.device.id);
+      const result = await auth.addWebDevice(deviceName, { clientDeviceId, userId });
       if (cleanupPairedResult) await cleanupPairedResult(result);
       response.setHeader('set-cookie', webClient.sessionCookie(result.token, origin));
-      return sendJson(response, 201, { ok: true, deviceId: result.deviceId });
+      return sendJson(response, 201, { ok: true, deviceId: result.deviceId, userId: result.userId });
     }
     if (method === 'POST' && path === '/web/api/logout') {
       fromPage();
