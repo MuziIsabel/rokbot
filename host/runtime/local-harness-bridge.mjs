@@ -35,6 +35,7 @@ import {
   wrapInferenceForSelfHosted,
 } from './local-state-tools.mjs';
 import { createLocalCanvasTools } from './local-canvas-tools.mjs';
+import { installAgentBoundCards, withAgentActionTarget } from './agent-bound-cards.mjs';
 import { createCurrentModelTool, createServedModelTracker } from './current-model.mjs';
 import {
   createModelChangeController, createProposeModelChangeTool, createTurnProvenance, describeRouteSummary,
@@ -1121,12 +1122,12 @@ function modelChangeControllerFor(tm, { dataDir, liveRouting, nextEntryId, creat
   installModelChangeConfirmation(tm, controller, {
     locate: async (agentId, entryId) => {
       if (typeof agentId !== 'string' || typeof entryId !== 'string') return null;
-      await tm.sessions?.ensureActionTarget?.(agentId);
-      const active = tm.sessions?.activeSession;
-      const session = active?.id === agentId ? active : tm.sessions?.liveSessions?.get?.(agentId);
-      if (!session || session.id !== agentId) return null;
-      const entry = readSessionTranscriptEntries(tm, session).find((item) => item?.id === entryId);
-      return entry ? { session, entry } : null;
+      // The card must be in this Bot's own transcript; ids repeat across Bots.
+      return await withAgentActionTarget(tm, agentId, async (session) => {
+        const entry = session.db?.getEntryById?.(entryId)
+          ?? readSessionTranscriptEntries(tm, session).find((item) => item?.id === entryId);
+        return entry ? { session, entry } : null;
+      });
     },
     settle: async ({ session, entry }, resolution, message) => {
       const responses = tm.userFormResponses;
@@ -2084,6 +2085,9 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
       wrappedRespondToWidget.__rokbotResourceRemoval = true;
       api.widgetResponses.respondToWidget = wrappedRespondToWidget;
     }
+    // Bind card actions to the Bot they came from (after the respondToWidget wrapper above, so it
+    // runs inside the same hold).
+    installAgentBoundCards(api, { library });
     if (api.backgroundWakes?.agentToAgent && typeof api.backgroundWakes.agentToAgent.runAgentInboundWake !== 'function') {
       // Ensure prototype or instance has runAgentInboundWake
       api.backgroundWakes.agentToAgent.runAgentInboundWake = async (agentId, messages) => {

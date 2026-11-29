@@ -22,6 +22,7 @@ import { reasoningOptions } from './model-policy.mjs';
 import { contextCacheFilePath } from './model-context-cache.mjs';
 import { createLocalExecBridge } from './local-exec-bridge.mjs';
 import { decorateHostExtensionsFor2bb5e41 } from './local-harness-bridge.mjs';
+import { installOwnWriteSecretStatus } from './agent-bound-cards.mjs';
 import { startLocalContentSearch } from './content-search.mjs';
 import { installLocalGroups } from './local-groups.mjs';
 
@@ -237,6 +238,7 @@ export function createExtensionStarter(library, modelConfig) {
       }
       const api = await (replacements[extension.id] ? replacements[extension.id](context) : extension.start(context));
       if (extension.id === 'attachments') return services.decorateAttachments(api);
+      if (extension.id === 'secrets') return installOwnWriteSecretStatus(api, { log: message => host.log(message) });
       if (extension.id === 'experiments') {
         context.onStop(() => capabilities.close());
         return capabilities.experiments(api);
