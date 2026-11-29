@@ -219,24 +219,27 @@ function requestItem(row, labels, prices) {
  * `names`: { agents, profiles, providers } as Maps or objects of id → name (or { name }).
  * `prices`: see rowCost(); without prices every cost is null.
  */
-async function collect(directory, { timeZone = 'UTC', now = new Date(), range: id = '7d', from, to, filters, names, prices } = {}) {
+async function collect(directory, { timeZone = 'UTC', now = new Date(), range: id = '7d', from, to, filters, names, prices, rowFilter = null } = {}) {
   const zone = new Intl.DateTimeFormat('en-CA', { timeZone }).resolvedOptions().timeZone;
   const today = localDate(now, zone);
   const first = id === 'all' ? await firstLedgerDate(directory) : null;
   const range = resolveRange(id, { today, from, to, first });
   const applied = normalizeFilters(filters), labels = labelsFrom(names), priced = prices && Object.keys(prices).length ? prices : null;
-  const all = await rangeRows(directory, zone, range.from, range.to);
+  const rawAll = await rangeRows(directory, zone, range.from, range.to);
+  const all = rowFilter ? rawAll.filter(item => rowFilter(item.row)) : rawAll;
   const items = all.filter(item => matches(item.row, applied));
   return { zone, today, range, applied, labels, priced, all, items, rows: items.map(item => item.row) };
 }
 
 export async function usageReport(directory, request = {}) {
-  const { now = new Date(), offset = 0, limit = 50 } = request;
+  const { now = new Date(), offset = 0, limit = 50, rowFilter = null } = request;
   const { zone, today, range, applied, labels, priced, all, items, rows } = await collect(directory, request);
   const totals = totalsOf(rows, priced);
   let previousTotals = null;
   if (range.previous) {
-    const before = (await rangeRows(directory, zone, range.previous.from, range.previous.to)).map(item => item.row).filter(row => matches(row, applied));
+    const before = (await rangeRows(directory, zone, range.previous.from, range.previous.to))
+      .map(item => item.row)
+      .filter(row => (!rowFilter || rowFilter(row)) && matches(row, applied));
     previousTotals = totalsOf(before, priced);
   }
   // Trend: every bucket of the range, also the empty ones, with tokens per model for the stacks.

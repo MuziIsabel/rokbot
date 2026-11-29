@@ -12,6 +12,19 @@ export const ATTACHMENT_VIDEO_MAX_BYTES = 200 * 1024 * 1024;
 export const UPLOAD_ATTACHMENT_JSON_LIMIT = 36 * 1024 * 1024;
 const VIDEO_EXT_RE = /\.(mp4|mov|webm|mkv|avi|m4v|mpeg|mpg|ogv)$/i;
 
+export function validateAttachmentFilename(rawName) {
+  check(
+    typeof rawName === "string" &&
+      rawName.length > 0 &&
+      Buffer.byteLength(rawName) <= 220 &&
+      ![".", ".."].includes(rawName) &&
+      !/[\\/\x00-\x1f\x7f]/.test(rawName),
+    400,
+    "附件文件名无效",
+  );
+  return rawName;
+}
+
 /**
  * Adapts the 1.27 single-request POST /api/uploadAttachment JSON payload
  * ({ agentId, filename, bytesBase64 }) onto the Host's existing
@@ -23,16 +36,7 @@ export async function uploadAttachmentViaChunks(
   { chunkBytes = ATTACHMENT_CHUNK_BYTES, signal } = {},
 ) {
   const agentId = validateAgentId(body?.agentId);
-  const rawName = body?.filename;
-  check(
-    typeof rawName === "string" &&
-      rawName.length > 0 &&
-      Buffer.byteLength(rawName) <= 220 &&
-      ![".", ".."].includes(rawName) &&
-      !/[\\/\x00-\x1f\x7f]/.test(rawName),
-    400,
-    "附件文件名无效",
-  );
+  const rawName = validateAttachmentFilename(body?.filename);
   const rawBase64 = body?.bytesBase64;
   check(
     typeof rawBase64 === "string" && rawBase64.length > 0,
@@ -92,7 +96,12 @@ export async function uploadAttachmentViaChunks(
   return { path: committedPath };
 }
 
-export async function attachmentDataUrl(source, root, urlRoot = root) {
+export async function attachmentDataUrl(
+  source,
+  root,
+  urlRoot = root,
+  { authorizeAgent = null } = {},
+) {
   let url;
   try {
     url = new URL(source);
@@ -106,11 +115,13 @@ export async function attachmentDataUrl(source, root, urlRoot = root) {
   );
   const pathname = fileURLToPath(url);
   const suffix = relative(resolve(urlRoot), pathname);
-  check(
-    /^agents\/[a-f0-9-]+\/attachments\/[a-zA-Z0-9._-]+$/.test(suffix),
-    403,
-    "附件不在允许的目录内",
+  const match = /^agents\/([a-f0-9-]+)\/attachments\/([a-zA-Z0-9._-]+)$/.exec(
+    suffix,
   );
+  check(match, 403, "附件不在允许的目录内");
+  if (authorizeAgent) {
+    check(await authorizeAgent(match[1]), 404, "附件不存在");
+  }
   const base = await realpath(root);
   let filename;
   try {

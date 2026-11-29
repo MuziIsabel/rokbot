@@ -1,4 +1,4 @@
-import { randomInt, randomUUID } from "node:crypto";
+import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { JsonStore, writePrivate } from "./storage.mjs";
@@ -12,43 +12,78 @@ import {
   sendJson,
   verifyPassword,
 } from "./security.mjs";
+import {
+  DEFAULT_TENANT_ID,
+  PRIMARY_USER_ID,
+  VALID_ROLES,
+  validateUserId,
+  validateUsername,
+} from "./tenants.mjs";
 
-const publicDevice = ({
-  id,
-  name,
-  platform,
-  clientDeviceId,
-  bundleId,
-  pairedWith,
-  createdAt,
-  revokedAt,
-  lastSeenAt,
-}) => ({
+const publicUser = (user) =>
+  user
+    ? {
+        id: user.id,
+        tenantId: user.tenantId ?? DEFAULT_TENANT_ID,
+        username: user.username,
+        displayName: user.displayName ?? user.username,
+        role: user.role === "admin" ? "admin" : "member",
+        disabled: Boolean(user.disabled),
+        isPrimary: Boolean(user.isPrimary),
+        createdAt: user.createdAt ?? null,
+        updatedAt: user.updatedAt ?? null,
+      }
+    : null;
+
+const publicDevice = (
+  {
+    id,
+    name,
+    platform,
+    clientDeviceId,
+    bundleId,
+    pairedWith,
+    userId,
+    createdAt,
+    revokedAt,
+    lastSeenAt,
+  },
+  user = null,
+) => ({
   id,
   name,
   platform,
   clientDeviceId: clientDeviceId ?? null,
   bundleId: bundleId ?? null,
   pairedWith: pairedWith ?? null,
+  userId: user?.id ?? userId ?? PRIMARY_USER_ID,
+  tenantId: user?.tenantId ?? DEFAULT_TENANT_ID,
+  role: user ? (user.role === "admin" ? "admin" : "member") : "admin",
   createdAt,
   revokedAt,
   lastSeenAt,
 });
+
 export function isAdminPairedDevice(device) {
+  if (device?.role === "member") return false;
   return device?.pairedWith === "password" || device?.pairedWith === "admin-web";
 }
+
 const normalizeKey = (value) =>
   typeof value === "string" ? value.replace(/[\s-]/g, "").toUpperCase() : "";
+
 export const validDeviceName = (value) =>
   check(
     typeof value === "string" && value.trim().length > 0 && value.length <= 80,
     400,
     "设备名称需要 1–80 个字符",
   );
+
 const seenAtMs = (item) => {
   const t = Date.parse(item.lastSeenAt ?? item.createdAt ?? 0);
   return Number.isFinite(t) ? t : 0;
 };
+
 export function normalizeClientDeviceId(value) {
   if (value === undefined || value === null || value === "") return null;
   check(typeof value === "string", 400, "客户端设备 ID 无效");
@@ -61,6 +96,7 @@ export function normalizeClientDeviceId(value) {
   );
   return trimmed;
 }
+
 export function normalizeBundleId(value) {
   if (value === undefined || value === null || value === "") return null;
   check(typeof value === "string", 400, "设备 Bundle ID 无效");
@@ -73,6 +109,25 @@ export function normalizeBundleId(value) {
   );
   return trimmed;
 }
+
+function validDisplayName(value, fallback) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return fallback;
+  }
+  check(
+    typeof value === "string" && !/[\p{Cc}\u2028\u2029]/u.test(value),
+    400,
+    "显示名称不能包含控制字符或换行",
+  );
+  const trimmed = value.trim();
+  check(
+    [...trimmed].length >= 1 && [...trimmed].length <= 80,
+    400,
+    "显示名称需要 1–80 个字符",
+  );
+  return trimmed;
+}
+
 export class Auth {
   constructor(
     dataDir,
@@ -85,13 +140,16 @@ export class Auth {
     this.store = new JsonStore(join(dataDir, "auth.json"), {
       version: 1,
       admin: null,
+      users: [],
       sessions: [],
       devices: [],
       pairing: [],
     });
   }
+
   async load() {
     await this.store.load();
+    await this.reconcileUsers();
     if (!this.initialized) {
       const filename = join(this.dataDir, "setup-key");
       this.setupKey = await readFile(filename, "utf8")
@@ -107,57 +165,357 @@ export class Auth {
     }
     return this;
   }
-  get initialized() {
-    return Boolean(this.store.value.admin);
+
+  async reconcileUsers() {
+    const state = this.store.value;
+    const users = Array.isArray(state.users) ? state.users : [];
+    const needsUsersArray = !Array.isArray(state.users);
+    const hasPrimary = users.some((u) => u && (u.isPrimary || u.id === PRIMARY_USER_ID));
+    const adminChanged =
+      state.admin &&
+      hasPrimary &&
+      users.find((u) => u && (u.isPrimary || u.id === PRIMARY_USER_ID))?.passwordHash?.hash !==
+        state.admin.hash;
+
+    if (!needsUsersArray && !(state.admin && !hasPrimary) && !adminChanged) {
+      return;
+    }
+
+    await this.store.mutate((next) => {
+      if (!Array.isArray(next.users)) next.users = [];
+      const now = new Date().toISOString();
+      if (next.admin) {
+        const primary = next.users.find(
+          (u) => u && (u.isPrimary || u.id === PRIMARY_USER_ID),
+        );
+        if (!primary) {
+          next.users.unshift({
+            id: PRIMARY_USER_ID,
+            tenantId: DEFAULT_TENANT_ID,
+            username: "admin",
+            displayName: "管理员",
+            role: "admin",
+            passwordHash: next.admin,
+            disabled: false,
+            isPrimary: true,
+            createdAt: now,
+            updatedAt: now,
+          });
+        } else if (primary.passwordHash?.hash !== next.admin.hash) {
+          // Keeps `rokbot admin --reset` (which writes top-level `state.admin`) in sync.
+          primary.passwordHash = next.admin;
+          primary.disabled = false;
+          primary.role = "admin";
+          primary.updatedAt = now;
+        }
+      }
+    });
   }
+
+  get initialized() {
+    return Boolean(
+      this.store.value.admin ||
+        (Array.isArray(this.store.value.users) &&
+          this.store.value.users.some((u) => u && u.role === "admin" && !u.disabled)),
+    );
+  }
+
+  _rawUser(id) {
+    return (this.store.value.users ?? []).find((u) => u && u.id === id) ?? null;
+  }
+
+  _rawPrimaryUser(users = this.store.value.users ?? []) {
+    return (
+      users.find((u) => u && (u.isPrimary || u.id === PRIMARY_USER_ID)) ??
+      users.find((u) => u && u.role === "admin" && !u.disabled) ??
+      null
+    );
+  }
+
+  _findUser(username) {
+    const users = this.store.value.users ?? [];
+    if (username === undefined || username === null || String(username).trim() === "") {
+      return this._rawPrimaryUser(users);
+    }
+    const lower = String(username).trim().toLowerCase();
+    return users.find((u) => u && u.username.toLowerCase() === lower) ?? null;
+  }
+
+  user(id) {
+    return publicUser(this._rawUser(id));
+  }
+
+  users() {
+    return (this.store.value.users ?? []).map(publicUser);
+  }
+
+  async createUser({
+    username,
+    password,
+    displayName,
+    role = "member",
+    tenantId = DEFAULT_TENANT_ID,
+  }) {
+    const cleanUsername = validateUsername(username);
+    check(VALID_ROLES.has(role), 400, "用户角色无效，应为 admin 或 member");
+    const cleanDisplayName = validDisplayName(displayName, cleanUsername);
+    const pwHash = await passwordHash(password);
+    const id = `u_${randomBytes(8).toString("hex")}`;
+    const now = new Date().toISOString();
+    let created;
+    await this.store.mutate((state) => {
+      state.users ??= [];
+      const lower = cleanUsername.toLowerCase();
+      check(
+        !state.users.some((u) => u && u.username.toLowerCase() === lower),
+        409,
+        "用户名已存在",
+      );
+      check(state.users.length < 200, 409, "用户数量已达上限");
+      const record = {
+        id,
+        tenantId,
+        username: cleanUsername,
+        displayName: cleanDisplayName,
+        role,
+        passwordHash: pwHash,
+        disabled: false,
+        isPrimary: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+      state.users.push(record);
+      created = publicUser(record);
+    });
+    return created;
+  }
+
+  async updateUser(id, patch = {}) {
+    validateUserId(id);
+    let pwHash = null;
+    if (patch.password !== undefined && patch.password !== null && patch.password !== "") {
+      pwHash = await passwordHash(patch.password);
+    }
+    if (patch.role !== undefined) {
+      check(VALID_ROLES.has(patch.role), 400, "用户角色无效，应为 admin 或 member");
+    }
+    if (patch.disabled !== undefined) {
+      check(typeof patch.disabled === "boolean", 400, "禁用状态无效");
+    }
+    let cleanDisplayName;
+    if (patch.displayName !== undefined) {
+      cleanDisplayName = validDisplayName(patch.displayName, "");
+    }
+
+    let updated;
+    const revokedDeviceIds = [];
+    await this.store.mutate((state) => {
+      state.users ??= [];
+      const target = state.users.find((u) => u && u.id === id);
+      check(target, 404, "用户不存在");
+      const now = new Date().toISOString();
+
+      if (patch.role !== undefined && patch.role !== target.role) {
+        check(!target.isPrimary, 400, "主管理员角色不能修改");
+        if (target.role === "admin" && patch.role !== "admin") {
+          const otherAdmins = state.users.filter(
+            (u) => u && u.id !== id && u.role === "admin" && !u.disabled,
+          );
+          check(otherAdmins.length > 0, 409, "至少保留一名可用管理员");
+        }
+        target.role = patch.role;
+        // Drop active sessions so new role takes effect on next login.
+        state.sessions = state.sessions.filter((s) => s.userId !== id);
+      }
+
+      if (patch.disabled !== undefined && patch.disabled !== Boolean(target.disabled)) {
+        check(!target.isPrimary, 400, "不能禁用主管理员");
+        if (patch.disabled && target.role === "admin") {
+          const otherAdmins = state.users.filter(
+            (u) => u && u.id !== id && u.role === "admin" && !u.disabled,
+          );
+          check(otherAdmins.length > 0, 409, "至少保留一名可用管理员");
+        }
+        target.disabled = patch.disabled;
+        if (patch.disabled) {
+          state.sessions = state.sessions.filter((s) => s.userId !== id);
+          state.pairing = state.pairing.filter((p) => p.userId !== id);
+          for (const d of state.devices) {
+            if ((d.userId ?? PRIMARY_USER_ID) === id && !d.revokedAt) {
+              revokedDeviceIds.push(d.id);
+            }
+          }
+        }
+      }
+
+      if (cleanDisplayName !== undefined) {
+        target.displayName = cleanDisplayName;
+      }
+      if (pwHash) {
+        target.passwordHash = pwHash;
+        if (target.isPrimary) state.admin = pwHash;
+      }
+      target.updatedAt = now;
+      updated = publicUser(target);
+    });
+    return { user: updated, revokedDeviceIds };
+  }
+
+  async deleteUser(id, { actorId = null } = {}) {
+    validateUserId(id);
+    check(id !== actorId, 400, "不能删除当前登录账号");
+    const revokedDeviceIds = [];
+    await this.store.mutate((state) => {
+      state.users ??= [];
+      const index = state.users.findIndex((u) => u && u.id === id);
+      check(index >= 0, 404, "用户不存在");
+      const target = state.users[index];
+      check(!target.isPrimary, 400, "主管理员不能删除");
+      if (target.role === "admin" && !target.disabled) {
+        const otherAdmins = state.users.filter(
+          (u) => u && u.id !== id && u.role === "admin" && !u.disabled,
+        );
+        check(otherAdmins.length > 0, 409, "至少保留一名可用管理员");
+      }
+      const now = new Date().toISOString();
+      state.users.splice(index, 1);
+      state.sessions = state.sessions.filter((s) => s.userId !== id);
+      state.pairing = state.pairing.filter((p) => p.userId !== id);
+      for (const device of state.devices) {
+        if ((device.userId ?? PRIMARY_USER_ID) === id && !device.revokedAt) {
+          device.revokedAt = now;
+          revokedDeviceIds.push(device.id);
+        }
+      }
+    });
+    return { ok: true, revokedDeviceIds };
+  }
+
   async setup(key, password) {
     check(!this.initialized, 409, "管理员已经设置");
     check(equal(key, this.setupKey), 401, "初始化 Key 无效");
     const admin = await passwordHash(password);
     const token = secret();
+    const now = new Date().toISOString();
     await this.store.mutate((state) => {
       check(!state.admin, 409, "管理员已经设置");
       state.admin = admin;
+      state.users = [
+        {
+          id: PRIMARY_USER_ID,
+          tenantId: DEFAULT_TENANT_ID,
+          username: "admin",
+          displayName: "管理员",
+          role: "admin",
+          passwordHash: admin,
+          disabled: false,
+          isPrimary: true,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ];
       state.sessions = [
-        { hash: hash(token), expiresAt: Date.now() + this.sessionMs },
+        {
+          hash: hash(token),
+          expiresAt: Date.now() + this.sessionMs,
+          userId: PRIMARY_USER_ID,
+          role: "admin",
+        },
       ];
     });
     this.setupKey = null;
     await rm(join(this.dataDir, "setup-key"), { force: true });
     return token;
   }
-  async login(password) {
+
+  async login(password, { username } = {}) {
     check(this.initialized, 409, "请先设置管理员");
+    const target = this._findUser(username);
+    const savedHash =
+      target && !target.disabled
+        ? target.passwordHash
+        : !username && this.store.value.admin
+          ? this.store.value.admin
+          : null;
     check(
-      await verifyPassword(password, this.store.value.admin),
+      savedHash && (await verifyPassword(password, savedHash)),
       401,
-      "管理员密码不正确",
+      username ? "用户名或密码不正确" : "管理员密码不正确",
     );
+    const userId = target?.id ?? PRIMARY_USER_ID;
+    const role = target?.role ?? "admin";
     const token = secret();
     await this.store.mutate((state) => {
       state.sessions = state.sessions
         .filter((item) => item.expiresAt > Date.now())
-        .slice(-19);
+        .slice(-39);
       state.sessions.push({
         hash: hash(token),
         expiresAt: Date.now() + this.sessionMs,
+        userId,
+        role,
       });
     });
     return token;
   }
-  adminSession(token) {
-    if (typeof token !== "string") return false;
-    const fingerprint = hash(token), now = Date.now();
-    return this.store.value.sessions.some(item => item.hash === fingerprint && item.expiresAt > now);
+
+  sessionInfo(token) {
+    if (typeof token !== "string") return null;
+    const fingerprint = hash(token);
+    const now = Date.now();
+    const item = this.store.value.sessions.find(
+      (entry) => entry.hash === fingerprint && entry.expiresAt > now,
+    );
+    if (!item) return null;
+    const userId = item.userId ?? PRIMARY_USER_ID;
+    const rawUser = this._rawUser(userId);
+    if (rawUser) {
+      if (rawUser.disabled) return null;
+      return {
+        userId: rawUser.id,
+        tenantId: rawUser.tenantId ?? DEFAULT_TENANT_ID,
+        username: rawUser.username,
+        displayName: rawUser.displayName ?? rawUser.username,
+        role: rawUser.role === "admin" ? "admin" : "member",
+        hash: item.hash,
+        expiresAt: item.expiresAt,
+      };
+    }
+    if (userId === PRIMARY_USER_ID && this.store.value.admin) {
+      return {
+        userId: PRIMARY_USER_ID,
+        tenantId: DEFAULT_TENANT_ID,
+        username: "admin",
+        displayName: "管理员",
+        role: "admin",
+        hash: item.hash,
+        expiresAt: item.expiresAt,
+      };
+    }
+    return null;
   }
+
+  adminSession(token) {
+    return this.sessionInfo(token)?.role === "admin";
+  }
+
   async logout(token) {
+    if (typeof token !== "string") return;
     await this.store.mutate((state) => {
       state.sessions = state.sessions.filter(
         (item) => item.hash !== hash(token),
       );
     });
   }
-  async createPairing() {
+
+  async createPairing({ userId = PRIMARY_USER_ID, createdBy = userId } = {}) {
+    validateUserId(userId);
+    const targetUser = this._rawUser(userId);
+    if (this.store.value.users?.length > 0) {
+      check(targetUser && !targetUser.disabled, 404, "用户不存在或已禁用");
+    } else {
+      check(userId === PRIMARY_USER_ID, 404, "用户不存在");
+    }
     const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let key;
     const expiresAt = Date.now() + this.pairingMs;
@@ -165,30 +523,51 @@ export class Auth {
     await this.store.mutate((state) => {
       state.pairing = state.pairing
         .filter((item) => item.expiresAt > Date.now())
-        .slice(-19);
-      do { key = Array.from({ length: 6 }, () => alphabet[randomInt(alphabet.length)]).join(""); }
-      while (state.pairing.some(item => item.hash === hash(key)));
-      state.pairing.push({ id, hash: hash(key), expiresAt });
+        .slice(-39);
+      do {
+        key = Array.from({ length: 6 }, () =>
+          alphabet[randomInt(alphabet.length)],
+        ).join("");
+      } while (state.pairing.some((item) => item.hash === hash(key)));
+      state.pairing.push({
+        id,
+        hash: hash(key),
+        expiresAt,
+        userId,
+        createdBy,
+      });
     });
     return {
       id,
+      userId,
       pairingKey: key,
       expiresAt: new Date(expiresAt).toISOString(),
     };
   }
-  pairingKeys() {
+
+  pairingKeys({ userId = null } = {}) {
     return this.store.value.pairing
-      .filter((item) => item.expiresAt > Date.now())
-      .map(({ id, expiresAt }) => ({ id, expiresAt }));
+      .filter(
+        (item) =>
+          item.expiresAt > Date.now() &&
+          (!userId || (item.userId ?? PRIMARY_USER_ID) === userId),
+      )
+      .map(({ id, expiresAt, userId: ownerId }) => ({
+        id,
+        expiresAt,
+        userId: ownerId ?? PRIMARY_USER_ID,
+      }));
   }
+
   /**
-   * Pairs a client with a one-time code or administrator password. `web` is set only by the Host's
+   * Pairs a client with a one-time code or user/administrator password. `web` is set only by the Host's
    * own web client sign-in; clients pairing through /connect/pair are desktops, Android phones or iOS devices.
    */
   async pair(
     {
       pairingKey,
       password,
+      username,
       deviceName,
       platform,
       clientKind,
@@ -200,60 +579,120 @@ export class Auth {
     validDeviceName(deviceName);
     const normalizedClientDeviceId = normalizeClientDeviceId(clientDeviceId);
     const normalizedBundleId = normalizeBundleId(bundleId);
-    if (!web) check(
-      ["desktop", "ios"].includes(platform),
-      400,
-      "设备类型应为 desktop 或 ios",
-    );
+    if (!web)
+      check(
+        ["desktop", "ios"].includes(platform),
+        400,
+        "设备类型应为 desktop 或 ios",
+      );
     const hasKey = pairingKey !== undefined && pairingKey !== null;
     const hasPassword = password !== undefined && password !== null;
     check(!(hasKey && hasPassword), 400, "请只提供配对码或管理员密码之一");
     check(hasKey || hasPassword, 400, "请提供配对码或管理员密码");
+
+    let resolvedUserId = PRIMARY_USER_ID;
+    let resolvedRole = "admin";
     if (hasPassword) {
-      check(typeof password === "string" && password.length > 0, 400, "请输入管理员密码");
-      check(this.initialized, 409, "请先设置管理员");
       check(
-        await verifyPassword(password, this.store.value.admin),
-        401,
-        "管理员密码不正确",
+        typeof password === "string" && password.length > 0,
+        400,
+        username ? "请输入密码" : "请输入管理员密码",
       );
+      check(this.initialized, 409, "请先设置管理员");
+      const targetUser = this._findUser(username);
+      const savedHash =
+        targetUser && !targetUser.disabled
+          ? targetUser.passwordHash
+          : !username && this.store.value.admin
+            ? this.store.value.admin
+            : null;
+      check(
+        savedHash && (await verifyPassword(password, savedHash)),
+        401,
+        username ? "用户名或密码不正确" : "管理员密码不正确",
+      );
+      resolvedUserId = targetUser?.id ?? PRIMARY_USER_ID;
+      resolvedRole = targetUser?.role ?? "admin";
     }
-    const kind = web ? "web" : platform === "desktop" && clientKind === "android" ? "android" : platform;
-    const pairedWith = hasPassword ? "password" : "pairing-key";
+
+    const kind = web
+      ? "web"
+      : platform === "desktop" && clientKind === "android"
+        ? "android"
+        : platform;
+    const pairedWith = hasPassword
+      ? resolvedRole === "admin"
+        ? "password"
+        : "user-password"
+      : "pairing-key";
+
     return this.addDevice(
       deviceName,
       kind,
-      state => {
-        if (hasPassword) return () => {};
+      (state) => {
+        if (hasPassword) return { userId: resolvedUserId, consume: () => {} };
         const index = state.pairing.findIndex(
           (item) =>
             item.hash === hash(normalizeKey(pairingKey)) &&
             item.expiresAt > Date.now(),
         );
         check(index >= 0, 401, "配对码无效、已使用或已过期");
-        return () => state.pairing.splice(index, 1);
+        const entry = state.pairing[index];
+        const ownerId = entry.userId ?? PRIMARY_USER_ID;
+        const owner = (state.users ?? []).find((u) => u && u.id === ownerId);
+        if ((state.users ?? []).length > 0) {
+          check(owner && !owner.disabled, 401, "配对码关联用户已禁用或不存在");
+        }
+        return {
+          userId: ownerId,
+          consume: () => state.pairing.splice(index, 1),
+        };
       },
       {
         clientDeviceId: normalizedClientDeviceId,
         bundleId: normalizedBundleId,
         legacyBundleIdFor,
         pairedWith,
+        userId: resolvedUserId,
       },
     );
   }
-  /** A browser opened from the signed-in admin page; the administrator needs no pairing code. */
-  async addWebDevice(deviceName, { clientDeviceId = null } = {}) {
+
+  /** A browser opened from the signed-in console; no pairing code required. */
+  async addWebDevice(
+    deviceName,
+    { clientDeviceId = null, userId = PRIMARY_USER_ID } = {},
+  ) {
+    validateUserId(userId);
+    const user = this._rawUser(userId);
+    if ((this.store.value.users ?? []).length > 0) {
+      check(user && !user.disabled, 404, "用户不存在或已禁用");
+    }
+    const role = user?.role ?? "admin";
     const normalizedClientDeviceId = normalizeClientDeviceId(clientDeviceId);
-    return this.addDevice(deviceName, "web", () => () => {}, {
-      clientDeviceId: normalizedClientDeviceId,
-      pairedWith: "admin-web",
-    });
+    return this.addDevice(
+      deviceName,
+      "web",
+      () => ({ userId, consume: () => {} }),
+      {
+        clientDeviceId: normalizedClientDeviceId,
+        pairedWith: role === "admin" ? "admin-web" : "user-web",
+        userId,
+      },
+    );
   }
+
   async addDevice(
     deviceName,
     platform,
     authorize,
-    { clientDeviceId = null, bundleId = null, legacyBundleIdFor = null, pairedWith = null } = {},
+    {
+      clientDeviceId = null,
+      bundleId = null,
+      legacyBundleIdFor = null,
+      pairedWith = null,
+      userId = PRIMARY_USER_ID,
+    } = {},
   ) {
     validDeviceName(deviceName);
     const trimmedName = deviceName.trim();
@@ -261,43 +700,56 @@ export class Auth {
     const generatedId = randomUUID();
     let finalId = generatedId;
     let reused = false;
+    let finalUserId = userId;
     const revokedDuplicateIds = [];
     await this.store.mutate((state) => {
-      const consume = authorize(state);
+      const authResult = authorize(state);
+      const consume =
+        typeof authResult === "function" ? authResult : authResult.consume;
+      if (typeof authResult === "object" && authResult?.userId) {
+        finalUserId = authResult.userId;
+      }
       const now = new Date().toISOString();
-      let matches = [];
+      let sameUserMatches = [];
       if (clientDeviceId) {
         const nameLower = trimmedName.toLowerCase();
         const byId = new Map();
         for (const item of state.devices) {
           if (item.revokedAt || item.platform !== platform) continue;
-          if (item.clientDeviceId === clientDeviceId) {
+          const itemOwner = item.userId ?? PRIMARY_USER_ID;
+          const matched =
+            item.clientDeviceId === clientDeviceId ||
+            (bundleId &&
+              !item.clientDeviceId &&
+              (item.bundleId ?? legacyBundleIdFor?.(item.id) ?? null) ===
+                bundleId &&
+              typeof item.name === "string" &&
+              item.name.trim().toLowerCase() === nameLower);
+          if (!matched) continue;
+          if (itemOwner === finalUserId) {
             byId.set(item.id, item);
-          } else if (
-            bundleId &&
-            !item.clientDeviceId &&
-            (item.bundleId ?? legacyBundleIdFor?.(item.id) ?? null) === bundleId &&
-            typeof item.name === "string" &&
-            item.name.trim().toLowerCase() === nameLower
-          ) {
-            byId.set(item.id, item);
+          } else {
+            // Never reuse a device slot across different users: revoke the previous user's token.
+            item.revokedAt ??= now;
+            revokedDuplicateIds.push(item.id);
           }
         }
-        matches = [...byId.values()].sort(
+        sameUserMatches = [...byId.values()].sort(
           (a, b) => seenAtMs(b) - seenAtMs(a),
         );
       }
-      if (matches.length > 0) {
-        const primary = matches[0];
+      if (sameUserMatches.length > 0) {
+        const primary = sameUserMatches[0];
         primary.name = trimmedName;
         primary.hash = hash(token);
         primary.clientDeviceId = clientDeviceId;
         if (bundleId) primary.bundleId = bundleId;
         primary.pairedWith = pairedWith;
+        primary.userId = finalUserId;
         primary.lastSeenAt = now;
         finalId = primary.id;
         reused = true;
-        for (const dup of matches.slice(1)) {
+        for (const dup of sameUserMatches.slice(1)) {
           dup.revokedAt ??= now;
           revokedDuplicateIds.push(dup.id);
         }
@@ -316,6 +768,7 @@ export class Auth {
           clientDeviceId,
           bundleId,
           pairedWith,
+          userId: finalUserId,
           hash: hash(token),
           createdAt: now,
           revokedAt: null,
@@ -323,8 +776,15 @@ export class Auth {
         });
       }
     });
-    return { deviceId: finalId, token, reused, revokedDuplicateIds };
+    return {
+      deviceId: finalId,
+      userId: finalUserId,
+      token,
+      reused,
+      revokedDuplicateIds,
+    };
   }
+
   async bindClientIdentity(
     id,
     {
@@ -341,27 +801,41 @@ export class Auth {
       return { revokedDuplicateIds };
     }
     await this.store.mutate((state) => {
-      const current = state.devices.find((item) => item.id === id && !item.revokedAt);
+      const current = state.devices.find(
+        (item) => item.id === id && !item.revokedAt,
+      );
       if (!current) return;
-      if (normalizedClientDeviceId) current.clientDeviceId = normalizedClientDeviceId;
+      if (normalizedClientDeviceId)
+        current.clientDeviceId = normalizedClientDeviceId;
       if (normalizedBundleId) current.bundleId = normalizedBundleId;
-      const effectiveBundleId = current.bundleId ?? legacyBundleIdFor?.(current.id) ?? null;
-      const nameLower = typeof (legacyName ?? current.name) === "string"
-        ? (legacyName ?? current.name).trim().toLowerCase()
-        : "";
+      const currentOwner = current.userId ?? PRIMARY_USER_ID;
+      const effectiveBundleId =
+        current.bundleId ?? legacyBundleIdFor?.(current.id) ?? null;
+      const nameLower =
+        typeof (legacyName ?? current.name) === "string"
+          ? (legacyName ?? current.name).trim().toLowerCase()
+          : "";
       const now = new Date().toISOString();
       for (const other of state.devices) {
-        if (other.id === id || other.revokedAt || other.platform !== current.platform) continue;
+        if (
+          other.id === id ||
+          other.revokedAt ||
+          other.platform !== current.platform
+        )
+          continue;
+        if ((other.userId ?? PRIMARY_USER_ID) !== currentOwner) continue;
         const sameClientId = Boolean(
-          normalizedClientDeviceId && other.clientDeviceId === normalizedClientDeviceId,
+          normalizedClientDeviceId &&
+            other.clientDeviceId === normalizedClientDeviceId,
         );
         const sameLegacyIdentity = Boolean(
           !other.clientDeviceId &&
-          effectiveBundleId &&
-          nameLower &&
-          (other.bundleId ?? legacyBundleIdFor?.(other.id) ?? null) === effectiveBundleId &&
-          typeof other.name === "string" &&
-          other.name.trim().toLowerCase() === nameLower,
+            effectiveBundleId &&
+            nameLower &&
+            (other.bundleId ?? legacyBundleIdFor?.(other.id) ?? null) ===
+              effectiveBundleId &&
+            typeof other.name === "string" &&
+            other.name.trim().toLowerCase() === nameLower,
         );
         if (sameClientId || sameLegacyIdentity) {
           other.revokedAt ??= now;
@@ -371,22 +845,49 @@ export class Auth {
     });
     return { revokedDuplicateIds };
   }
+
   authenticate(token) {
     if (typeof token !== "string") return null;
     const fingerprint = hash(token);
     const device = this.store.value.devices.find(
       (item) => !item.revokedAt && item.hash === fingerprint,
     );
-    return device ? publicDevice(device) : null;
+    if (!device) return null;
+    const ownerId = device.userId ?? PRIMARY_USER_ID;
+    const users = this.store.value.users ?? [];
+    if (users.length > 0) {
+      const user = users.find((u) => u && u.id === ownerId);
+      if (!user || user.disabled) return null;
+      return publicDevice(device, user);
+    }
+    return publicDevice(device);
   }
+
   device(id) {
-    return this.store.value.devices.find(
+    const raw = this.store.value.devices.find(
       (item) => item.id === id && !item.revokedAt,
     );
+    if (!raw) return undefined;
+    const ownerId = raw.userId ?? PRIMARY_USER_ID;
+    const user = this._rawUser(ownerId);
+    if ((this.store.value.users ?? []).length > 0 && (!user || user.disabled)) {
+      return undefined;
+    }
+    return publicDevice(raw, user);
   }
-  devices() {
-    return this.store.value.devices.map(publicDevice);
+
+  devices({ userId = null } = {}) {
+    const users = this.store.value.users ?? [];
+    return this.store.value.devices
+      .filter((item) => !userId || (item.userId ?? PRIMARY_USER_ID) === userId)
+      .map((item) => {
+        const owner = users.find(
+          (u) => u && u.id === (item.userId ?? PRIMARY_USER_ID),
+        );
+        return publicDevice(item, owner);
+      });
   }
+
   async touch(id) {
     const device = this.device(id);
     if (!device || Date.now() - Date.parse(device.lastSeenAt ?? 0) < 60_000)
@@ -401,8 +902,13 @@ export class Auth {
       if (current) current.lastSeenAt = new Date().toISOString();
     });
     this.touchWrites.set(id, pending);
-    try { await pending; } finally { this.touchWrites.delete(id); }
+    try {
+      await pending;
+    } finally {
+      this.touchWrites.delete(id);
+    }
   }
+
   async revoke(id) {
     await this.store.mutate((state) => {
       const device = state.devices.find((item) => item.id === id);
@@ -422,7 +928,7 @@ export async function handleConnectPair({
   legacyBundleIdFor = null,
   onPaired = null,
 }) {
-  check(federation.role() === 'primary', 403, 'Connect to the primary Host');
+  check(federation.role() === "primary", 403, "Connect to the primary Host");
   limiter.check(`pair:${request.socket.remoteAddress}`, 6);
   limiter.check("pair:global", 60);
   const body = await jsonBody(request);

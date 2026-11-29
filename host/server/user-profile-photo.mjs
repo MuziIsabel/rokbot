@@ -53,12 +53,15 @@ export class UserProfilePhoto {
     this.origin = origin;
   }
 
-  current(request) {
-    return clientProfile(this.profile.current(), { origin: this.origin(request) });
+  async current(request, { userId = 'default' } = {}) {
+    const profile = typeof this.profile.currentAsync === 'function'
+      ? await this.profile.currentAsync(userId)
+      : this.profile.current(userId);
+    return clientProfile(profile, { origin: this.origin(request) });
   }
 
   /** Saves the selfie into the Host profile (an empty imageDataUrl clears it). */
-  async save(input, request) {
+  async save(input, request, { userId = 'default' } = {}) {
     const language = requestLanguage(request.headers?.['accept-language']);
     if (input?.kind !== USER_PROFILE_PHOTO_KIND)
       throw new HttpError(400, language === 'zh' ? '不支持的头像类型。' : 'Unsupported avatar kind.', { appCode: 'profile-invalid' });
@@ -76,33 +79,38 @@ export class UserProfilePhoto {
       }
     }
     const avatarDataUrl = value === '' ? null : value;
-    const current = this.profile.current();
+    const current = typeof this.profile.currentAsync === 'function'
+      ? await this.profile.currentAsync(userId)
+      : this.profile.current(userId);
     const saved = avatarDataUrl === (current.avatarDataUrl ?? null)
       ? current
       // The version moves with every change so the client's image cache key moves too.
       : await this.profile.save({
         displayName: typeof current.displayName === 'string' && current.displayName.trim() ? current.displayName : '本地工作区',
         avatarDataUrl,
-      }, { extra: { avatarVersion: (Number.isInteger(current.avatarVersion) && current.avatarVersion >= 0 ? current.avatarVersion : 0) + 1 } });
+      }, { userId, extra: { avatarVersion: (Number.isInteger(current.avatarVersion) && current.avatarVersion >= 0 ? current.avatarVersion : 0) + 1 } });
     return { profile: clientProfile(saved, { origin: this.origin(request) }) };
   }
 
   /** The two RPC paths; both reply in the RPC JSON shape (HTTP 200). */
-  async route(request, response) {
+  async route(request, response, { userId = request.rokbotUserId ?? 'default' } = {}) {
     const path = request.url.split('?')[0];
     if (path === PROFILE_RPC_PATH) {
       check(request.method === 'GET' || request.method === 'POST', 405, '不支持的请求方法');
       if (request.method === 'POST') await jsonBody(request, 64 * 1024, { allowEmpty: true }).catch(() => ({}));
-      return sendJson(response, 200, { profile: this.current(request) });
+      return sendJson(response, 200, { profile: await this.current(request, { userId }) });
     }
     check(request.method === 'POST', 405, '不支持的请求方法');
     const input = await jsonBody(request, MAX_PHOTO_BODY, { allowEmpty: true });
-    return sendJson(response, 200, await this.save(input, request));
+    return sendJson(response, 200, await this.save(input, request, { userId }));
   }
 
   /** GET /local/profile/avatar: the profile avatar bytes behind clientProfile's image URL. */
-  serveAvatar(response) {
-    const value = this.profile.current().avatarDataUrl;
+  async serveAvatar(response, { userId = 'default' } = {}) {
+    const profile = typeof this.profile.currentAsync === 'function'
+      ? await this.profile.currentAsync(userId)
+      : this.profile.current(userId);
+    const value = profile.avatarDataUrl;
     const match = typeof value === 'string' && /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(value);
     if (!match) {
       response.writeHead(404, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });

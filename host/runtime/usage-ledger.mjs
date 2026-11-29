@@ -137,7 +137,7 @@ function buckets(items, period, today) {
  * and the last 30 local days, each with the same totals, a per-model breakdown and `buckets`
  * (per hour for today, per day otherwise). `period` keeps only that period in `periods`.
  */
-export async function usageSummary(directory, timeZone = 'UTC', now = new Date(), { period: only } = {}) {
+export async function usageSummary(directory, timeZone = 'UTC', now = new Date(), { period: only, rowFilter = null } = {}) {
   const zone = new Intl.DateTimeFormat('en-CA', { timeZone }).resolvedOptions().timeZone;
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
   const longest = Math.max(...USAGE_PERIODS.map(period => period.days));
@@ -148,6 +148,7 @@ export async function usageSummary(directory, timeZone = 'UTC', now = new Date()
     if (!entry) continue;
     const stamps = localHours(entry, zone);
     entry.rows.forEach((row, index) => {
+      if (rowFilter && !rowFilter(row)) return;
       const stamp = stamps[index], date = stamp.slice(0, 10);
       if (date < first || date > today || seen.has(row.id)) return;
       seen.add(row.id); rows.push({ row, date, stamp });

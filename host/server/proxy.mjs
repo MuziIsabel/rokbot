@@ -109,12 +109,14 @@ export function sseRewriter(rewrite) {
       return text;
     }
     let written = false;
+    const rewritten = rewrite(value);
+    if (rewritten === null) return "";
     return lines
       .flatMap((line) => {
         if (!line.startsWith("data:")) return [line];
         if (written) return [];
         written = true;
-        return [`data: ${JSON.stringify(rewrite(value))}`];
+        return [`data: ${JSON.stringify(rewritten)}`];
       })
       .join("\n");
   }
@@ -126,7 +128,8 @@ export function sseRewriter(rewrite) {
           throw new Error("SSE frame exceeds limit");
         let boundary;
         while ((boundary = /\r?\n\r?\n/.exec(buffered))) {
-          this.push(`${block(buffered.slice(0, boundary.index))}\n\n`);
+          const out = block(buffered.slice(0, boundary.index));
+          if (out) this.push(`${out}\n\n`);
           buffered = buffered.slice(boundary.index + boundary[0].length);
         }
         done();
@@ -136,7 +139,10 @@ export function sseRewriter(rewrite) {
     },
     flush(done) {
       buffered += decoder.end();
-      if (buffered) this.push(block(buffered));
+      if (buffered) {
+        const out = block(buffered);
+        if (out) this.push(out);
+      }
       done();
     },
   });
@@ -208,6 +214,7 @@ export function proxyHttp(
     target,
     path,
     token,
+    body: bufferedBody = null,
     rewrite,
     ticketCookie,
     transformHtml,
@@ -218,10 +225,19 @@ export function proxyHttp(
   },
 ) {
   const transport = target.protocol === "https:" ? https : http;
+  const headers = upstreamHeaders(request.headers, target, token, false, undefined, extraHeaders);
+  let bodyBuffer = null;
+  if (bufferedBody !== null && bufferedBody !== undefined) {
+    bodyBuffer = Buffer.isBuffer(bufferedBody)
+      ? bufferedBody
+      : Buffer.from(String(bufferedBody), "utf8");
+    delete headers["transfer-encoding"];
+    headers["content-length"] = String(bodyBuffer.length);
+  }
   const upstream = transport.request(target, {
     path,
     method: request.method,
-    headers: upstreamHeaders(request.headers, target, token, false, undefined, extraHeaders),
+    headers,
   });
   response.on("close", () => upstream.destroy());
   request.on("error", () => upstream.destroy());
@@ -319,7 +335,11 @@ export function proxyHttp(
       pipeline(...streams, () => upstream.destroy());
     }
   });
-  request.pipe(upstream);
+  if (bodyBuffer !== null) {
+    upstream.end(bodyBuffer);
+  } else {
+    request.pipe(upstream);
+  }
 }
 export function proxyWebSocket(request, socket, head, { target, path, token, origin }) {
   const transport = target.protocol === "https:" ? https : http;

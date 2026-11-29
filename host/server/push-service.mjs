@@ -21,8 +21,8 @@ function clearProviders(target, keep) {
   if (keep !== 'fcm') delete target.fcmToken;
 }
 export class PushService {
-  constructor(dataDir, auth, { transports = new PushTransports(), retryMs = 5000, enabled = () => true } = {}) {
-    this.enabled = enabled; this.auth = auth; this.transports = transports; this.retryMs = retryMs;
+  constructor(dataDir, auth, { transports = new PushTransports(), retryMs = 5000, enabled = () => true, canDeliver = () => true } = {}) {
+    this.enabled = enabled; this.canDeliver = canDeliver; this.auth = auth; this.transports = transports; this.retryMs = retryMs;
     this.config = new PushConfig(dataDir);
     this.store = new JsonStore(join(dataDir, 'device-push.json'), { version: 1, devices: {}, jobs: [] });
     this.closed = false; this.timer = null; this.running = null;
@@ -55,7 +55,7 @@ export class PushService {
         configured,
         lastAttemptAt, lastDeliveredAt, lastError, registrationError } };
   }
-  devices() { return this.auth.devices().map(device => this.publicDevice(device)); }
+  devices({ userId = null } = {}) { return this.auth.devices({ userId }).map(device => this.publicDevice(device)); }
   get(deviceId) {
     const device = this.auth.devices().find(value => value.id === deviceId);
     check(device, 404, '设备不存在'); return this.publicDevice(device);
@@ -232,14 +232,15 @@ export class PushService {
     if (input.foreground !== undefined) this.setForeground(deviceId, input.foreground);
     return this.get(deviceId);
   }
-  async deduplicateDevices({ revokeDevice }) {
-    const active = this.devices().filter(d => !d.revokedAt);
+  async deduplicateDevices({ revokeDevice, userId = null }) {
+    const active = this.devices({ userId }).filter(d => !d.revokedAt);
     const groups = new Map();
     for (const d of active) {
+      const owner = d.userId ?? 'default';
       const key = d.clientDeviceId
-        ? `cid:${d.platform}:${d.clientDeviceId}`
+        ? `cid:${owner}:${d.platform}:${d.clientDeviceId}`
         : d.bundleId
-          ? `legacy:${d.platform}:${d.bundleId}:${String(d.name ?? '').trim().toLowerCase()}`
+          ? `legacy:${owner}:${d.platform}:${d.bundleId}:${String(d.name ?? '').trim().toLowerCase()}`
           : `id:${d.id}`;
       let list = groups.get(key);
       if (!list) {
@@ -318,6 +319,7 @@ export class PushService {
     const ids = [];
     await this.store.mutate(state => {
       for (const device of authDevices) {
+        if (!this.canDeliver(device, item)) continue;
         if (item.type === 'update' && item.targetPlatform === 'android') {
           const targetKind = this.publicDevice(device).kind;
           if (targetKind !== 'android' && device.platform !== 'android') continue;

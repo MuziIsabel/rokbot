@@ -13,17 +13,18 @@ export class Notifications {
     this.replayLimit = replayLimit;
     this.replayMaxBytes = replayMaxBytes;
     this.onPublish = onPublish;
-    this.clients = new Set();
+    this.clients = new Map();
     this.pending = new Set();
   }
   async load() {
     await this.store.load();
     return this;
   }
-  list(after) {
+  list(after, { filter = null } = {}) {
     const items = this.store.value.items;
     const index = after ? items.findIndex((item) => item.id === after) : -1;
-    return items.slice(index + 1);
+    const sliced = items.slice(index + 1);
+    return filter ? sliced.filter(filter) : sliced;
   }
   async publish(input) {
     check(
@@ -87,7 +88,9 @@ export class Notifications {
     // The Host can retry an identical ID after an interrupted enqueue.
     await this.onPublish?.(result.item);
     if (result.created)
-      for (const response of this.clients) this.send(response, result.item);
+      for (const [response, filter] of this.clients) {
+        if (!filter || filter(result.item)) this.send(response, result.item);
+      }
     return result;
   }
   format(item) {
@@ -98,10 +101,10 @@ export class Notifications {
     if (response.writableLength > 256 * 1024) return response.destroy();
     response.write(this.format(item));
   }
-  replayItems(after) {
+  replayItems(after, { filter = null } = {}) {
     const items = this.store.value.items;
     const hasCursor = Boolean(after) && items.some((item) => item.id === after);
-    const pending = this.list(after);
+    const pending = this.list(after, { filter });
     if (hasCursor) return pending;
     // Without a known Last-Event-ID, cap initial replay by count and bytes so
     // large retained histories do not overflow the SSE socket buffer on connect.
@@ -115,14 +118,14 @@ export class Notifications {
     }
     return selected.reverse();
   }
-  subscribe(request, response) {
+  subscribe(request, response, { filter = null } = {}) {
     response.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
       "x-accel-buffering": "no",
     });
     response.flushHeaders();
-    const queue = this.replayItems(request.headers["last-event-id"]);
+    const queue = this.replayItems(request.headers["last-event-id"], { filter });
     const queuedIds = new Set(queue.map((item) => item.id));
     let lastQueuedId = queue.at(-1)?.id ?? null;
     let closed = false;
@@ -144,7 +147,7 @@ export class Notifications {
       while (!closed && !response.destroyed && !response.writableEnded) {
         if (index >= queue.length) {
           const arrivals = lastQueuedId
-            ? this.list(lastQueuedId).filter((item) => !queuedIds.has(item.id))
+            ? this.list(lastQueuedId, { filter }).filter((item) => !queuedIds.has(item.id))
             : [];
           if (arrivals.length) {
             for (const item of arrivals) {
@@ -165,12 +168,12 @@ export class Notifications {
       if (closed || response.destroyed || response.writableEnded) return;
       response.write(": connected\n\n");
       this.pending.delete(response);
-      this.clients.add(response);
+      this.clients.set(response, filter);
     };
     pump();
   }
   close() {
     for (const response of this.pending) response.destroy();
-    for (const response of this.clients) response.destroy();
+    for (const response of this.clients.keys()) response.destroy();
   }
 }
