@@ -47,6 +47,7 @@ import {
 import { installAutoCompaction } from './auto-compaction.mjs';
 import { isSummarizingAgent } from './host-summarize.mjs';
 import { Models } from '../server/models.mjs';
+import { readAgentOwnerSync } from '../server/tenants.mjs';
 
 const patchedLibraries = new WeakSet();
 
@@ -761,7 +762,10 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const memoryStore = memoryExt?.createAgentStore
     ? memoryExt.createAgentStore(agentDir)
     : createLocalAgentMemoryStore(library, agentDir);
-  const userMemory = memoryExt?.userMemory ?? createLocalUserMemoryStore(library, sandRoot);
+  const agentOwnerId = readAgentOwnerSync(sandRoot, agentId);
+  const userMemory = agentOwnerId
+    ? createLocalUserMemoryStore(library, sandRoot, { userId: agentOwnerId })
+    : (memoryExt?.userMemory ?? createLocalUserMemoryStore(library, sandRoot, { agentId }));
 
   const baseGates = typeof pt.defaultSandRunnerGates === 'function'
     ? pt.defaultSandRunnerGates('local-host')

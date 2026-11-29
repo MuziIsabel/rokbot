@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { listAgentLibraryFiles } from '../server/library.mjs';
+import { readAgentOwnerSync, VALID_USER_ID_RE } from '../server/tenants.mjs';
 
 const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
 const BOX_TRANSFER_TIMEOUT_MS = 60_000;
@@ -54,10 +55,16 @@ function writeMemoryDirFile(filePath, content) {
   writeFileSync(filePath, content, { mode: 0o600 });
 }
 
-/** Shared user-level memory store at `<sandRoot>/user-memory`. */
-export function createLocalUserMemoryStore(library, sandRoot) {
+/** Shared user-level memory store at `<sandRoot>/user-memory` (or `<sandRoot>/tenants/<userId>/user-memory` in multi-tenant mode). */
+export function createLocalUserMemoryStore(library, sandRoot, { userId, agentId } = {}) {
   if (!sandRoot || typeof library?.MemoryFolderView !== 'function') return undefined;
-  const memoryDir = join(sandRoot, 'user-memory');
+  let resolvedUserId = typeof userId === 'string' && VALID_USER_ID_RE.test(userId) ? userId : null;
+  if (!resolvedUserId && agentId) {
+    resolvedUserId = readAgentOwnerSync(sandRoot, agentId);
+  }
+  const memoryDir = resolvedUserId
+    ? join(sandRoot, 'tenants', resolvedUserId, 'user-memory')
+    : join(sandRoot, 'user-memory');
   const view = new library.MemoryFolderView(
     memoryDir,
     () => readMemoryDirFiles(memoryDir),
