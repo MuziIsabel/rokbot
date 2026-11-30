@@ -83,14 +83,30 @@ let blurredAt = focused ? 0 : Date.now();
 const connectionListeners = new Set();
 const voiceListeners = new Set();
 let profile = null;
+let localStatus = null;
 const gateway = createGateway({
   onUnauthorized: () => { void native('unauthorized').catch(() => {}); },
-  onConnected: () => reportFocus(),
+  onConnected: () => { reportFocus(); void refreshRole(); },
   onStateChanged: () => reportConnection(),
 });
+async function refreshRole() {
+  try {
+    const status = await gateway.request('/local/status', null, timeout(10000), 'GET');
+    if (status && typeof status === 'object') {
+      localStatus = status;
+      const isMember = status.role === 'member' || status.hostConfigReadOnly === true;
+      document.documentElement.classList.toggle('rokbot-role-member', isMember);
+      document.documentElement.dataset.rokbotRole = isMember ? 'member' : 'admin';
+      reportConnection();
+    }
+  } catch {}
+}
 function connectionStatus() {
+  const role = localStatus?.role ?? 'admin';
+  const hostConfigReadOnly = localStatus?.hostConfigReadOnly === true || role === 'member';
   return { paired: true, connected: true, server, tailcat: connection.tailcat === true,
     transportPath: connection.transportPath ?? 'direct',
+    role, hostConfigReadOnly,
     state: gateway.getState(), profile: profile?.current() ?? null, error: '' };
 }
 function reportConnection() {
@@ -265,7 +281,10 @@ function canvasId(value) {
 window.localBot = Object.freeze({
   locale,
   platform: 'android',
-  openManagement: () => { void native('open-external', { url: `${server}/admin` }).catch(() => {}); },
+  openManagement: () => {
+    if (localStatus?.role === 'member' || localStatus?.hostConfigReadOnly === true) return;
+    void native('open-external', { url: `${server}/admin` }).catch(() => {});
+  },
   updateProfile: async (id, fields) => {
     if (typeof id !== 'string' || !fields || Object.entries(fields).some(([key, value]) => !['title', 'description'].includes(key) || typeof value !== 'string'))
       throw new Error('Invalid Bot profile');

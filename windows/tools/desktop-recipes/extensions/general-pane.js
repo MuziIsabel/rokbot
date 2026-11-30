@@ -408,6 +408,7 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
   const [pendingKeys, setPendingKeys] = Q.useState({});
   const [legacyRouting, setLegacyRouting] = Q.useState(false);
   const [canConfigure, setCanConfigure] = Q.useState(true);
+  const [userRole, setUserRole] = Q.useState('admin');
   const [authStatus, setAuthStatus] = Q.useState(null);
   const [reload, setReload] = Q.useState(null);
   const [error, setError] = Q.useState('');
@@ -492,6 +493,15 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
     try {
       const statusRes = typeof api.getLocalStatus === 'function' ? await api.getLocalStatus().catch(() => null) : null;
       if (!aliveRef.current || !openRef.current || pollTokenRef.current !== myToken) return;
+      const isMember = statusRes?.role === 'member' || statusRes?.hostConfigReadOnly === true;
+      setUserRole(isMember ? 'member' : 'admin');
+      if (isMember) {
+        setCanConfigure(false);
+        setAuthStatus(403);
+        setError('');
+        setLoading(false);
+        return;
+      }
       if (statusRes && statusRes.ok !== false && statusRes.canConfigureModel === false) {
         setCanConfigure(false);
         setAuthStatus(403);
@@ -990,7 +1000,21 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
               }) : null,
             ],
           }),
-          loading ? $.jsx('p', { role: 'status', children: grokText('正在读取模型配置…', 'Loading model configuration…') }) : $.jsxs($.Fragment, {
+          loading ? $.jsx('p', { role: 'status', children: grokText('正在读取模型配置…', 'Loading model configuration…') }) : userRole === 'member' ? $.jsxs('div', {
+            className: 'rok-model-section',
+            'data-inherited-readonly': 'true',
+            children: [
+              $.jsx('strong', { children: grokText('只读继承自上级 Host 配置', 'Read-only inherited Host configuration') }),
+              $.jsx('p', {
+                className: 'grok-host-hint',
+                role: 'status',
+                children: grokText(
+                  '当前账号为普通用户，对话模型、MCP 连接器与系统级策略由 Host 管理员统一维护并自动继承；你可以继续管理自己的 Bot、侧边栏置顶/分组、资料库与个人密码。',
+                  'Member accounts inherit Host-level chat models, connectors, and policies as read-only. You can still manage your own Bots, pinned sidebar items, library, and account password.',
+                ),
+              }),
+            ],
+          }) : $.jsxs($.Fragment, {
             children: [
               !canConfigure ? $.jsxs('div', {
                 className: 'rok-model-section',
@@ -1595,7 +1619,7 @@ function RokModelConfigModal({ open, onOpenChange, onSaved }) {
 }
 
 function RokModelSettings() {
-  const [summary, setSummary] = Q.useState({ loaded: false, needsModel: false, canConfigureModel: true, text: '', reloadStatus: 'none' });
+  const [summary, setSummary] = Q.useState({ loaded: false, needsModel: false, canConfigureModel: true, isMember: false, text: '', reloadStatus: 'none' });
   const [localOpen, setLocalOpen] = Q.useState(false);
   const aliveRef = Q.useRef(true);
 
@@ -1603,23 +1627,28 @@ function RokModelSettings() {
     const api = globalThis.window?.localBot;
     if (!api?.getLocalStatus && !api?.getModelConfig) return;
     try {
-      const [statusRes, modelRes] = await Promise.all([
-        typeof api.getLocalStatus === 'function' ? api.getLocalStatus().catch(() => null) : Promise.resolve(null),
-        typeof api.getModelConfig === 'function' ? api.getModelConfig().catch(() => null) : Promise.resolve(null),
-      ]);
+      const statusRes = typeof api.getLocalStatus === 'function' ? await api.getLocalStatus().catch(() => null) : null;
+      const isMember = statusRes?.role === 'member' || statusRes?.hostConfigReadOnly === true;
+      const modelRes = !isMember && typeof api.getModelConfig === 'function'
+        ? await api.getModelConfig().catch(() => null)
+        : null;
       if (!aliveRef.current) return;
-      const canConfigureModel = statusRes?.canConfigureModel !== false && modelRes?.canConfigureModel !== false && modelRes?.status !== 403 && modelRes?.status !== 401;
+      const canConfigureModel = !isMember && statusRes?.canConfigureModel !== false && modelRes?.canConfigureModel !== false && modelRes?.status !== 403 && modelRes?.status !== 401;
       const cfg = modelRes?.ok ? rokUnwrapRouting(modelRes) : rokEmptyRouting();
       const defaultProfile = cfg.defaultRoute ? cfg.profiles.find(p => p.id === cfg.defaultRoute.profileId) : null;
       const defaultProvider = defaultProfile ? cfg.providers.find(p => p.id === defaultProfile.providerId) : null;
       const needsModel = statusRes?.ok ? Boolean(statusRes.needsModel) : (modelRes?.ok ? !defaultProfile : false);
       const reloadStatus = modelRes?.reload?.status ?? statusRes?.reload?.status ?? 'none';
-      const text = defaultProfile
-        ? `${defaultProfile.name} · ${defaultProfile.model}${defaultProvider ? ` · ${defaultProvider.name}` : ''}`
-        : needsModel
-          ? grokText('尚未配置对话模型', 'No chat model configured')
-          : grokText('使用 Host 模型配置', 'Managed by Host');
-      setSummary({ loaded: true, needsModel, canConfigureModel, text, reloadStatus });
+      const text = isMember
+        ? (needsModel
+          ? grokText('Host 管理员尚未配置对话模型', 'Host admin has not configured a chat model yet')
+          : grokText('已继承 Host 管理员的模型配置（只读）', 'Inherited from Host admin (read-only)'))
+        : defaultProfile
+          ? `${defaultProfile.name} · ${defaultProfile.model}${defaultProvider ? ` · ${defaultProvider.name}` : ''}`
+          : needsModel
+            ? grokText('尚未配置对话模型', 'No chat model configured')
+            : grokText('使用 Host 模型配置', 'Managed by Host');
+      setSummary({ loaded: true, needsModel, canConfigureModel, isMember, text, reloadStatus });
     } catch {
       if (aliveRef.current) setSummary(prev => ({ ...prev, loaded: true }));
     }
@@ -1656,9 +1685,11 @@ function RokModelSettings() {
 
   const statusHint = summary.reloadStatus === 'waiting' || summary.reloadStatus === 'pending'
     ? grokText('正在等待 Host 应用配置…', 'Waiting for Host reload…')
-    : !summary.canConfigureModel
-      ? grokText('当前设备无权直接修改，可在 Host 管理后台查看或使用管理员密码配对。', 'Read-only on this device. Pair with admin password or use Host Admin.')
-      : summary.text;
+    : summary.isMember
+      ? grokText('普通用户只读继承 Host 级配置，如需调整请联系管理员。', 'Read-only inherited Host config. Contact your admin for changes.')
+      : !summary.canConfigureModel
+        ? grokText('当前设备无权直接修改，可在 Host 管理后台查看或使用管理员密码配对。', 'Read-only on this device. Pair with admin password or use Host Admin.')
+        : summary.text;
 
   return $.jsxs($.Fragment, {
     children: [
@@ -1675,9 +1706,11 @@ function RokModelSettings() {
             size: 'md',
             style: vr.actionWeakBorder,
             variant: 'secondary',
-            children: summary.canConfigureModel
-              ? grokText('配置模型', 'Configure model')
-              : grokText('查看配置', 'View config'),
+            children: summary.isMember
+              ? grokText('查看继承配置', 'View inherited config')
+              : summary.canConfigureModel
+                ? grokText('配置模型', 'Configure model')
+                : grokText('查看配置', 'View config'),
           }),
         }),
       }),
@@ -1807,11 +1840,22 @@ function GrokHostConnection() {
   const [changingPassword, setChangingPassword] = Q.useState(false);
   const [currentPassword, setCurrentPassword] = Q.useState(''), [newPassword, setNewPassword] = Q.useState(''), [confirmPassword, setConfirmPassword] = Q.useState('');
   const [notice, setNotice] = Q.useState('');
+  const [localRole, setLocalRole] = Q.useState(null);
   const [busy, setBusy] = Q.useState(false), [error, setError] = Q.useState(''), [status, setStatus] = Q.useState(null);
   const input = Q.useRef(null), submitting = Q.useRef(false), composing = Q.useRef(false), editingRef = Q.useRef(false);
   editingRef.current = editing;
-  const applyStatus = value => { setStatus(value); if (!editingRef.current && !submitting.current) { setTailcat(value.tailcat === true); if (value.server) setServer(value.server); } };
-  const refresh = () => window.localBot.connectionStatus().then(applyStatus).catch(failure => setError(failure.message));
+  const applyStatus = value => {
+    setStatus(value);
+    if (value?.role) setLocalRole(value.role);
+    if (!editingRef.current && !submitting.current) { setTailcat(value.tailcat === true); if (value.server) setServer(value.server); }
+  };
+  const refresh = () => {
+    const req = window.localBot.connectionStatus().then(applyStatus).catch(failure => setError(failure.message));
+    if (typeof window.localBot.getLocalStatus === 'function') {
+      void window.localBot.getLocalStatus().then(res => { if (res?.role) setLocalRole(res.role); }).catch(() => {});
+    }
+    return req;
+  };
   const request = () => { window.__grokLocalConnectionRequested = false; setError(''); setNotice(''); setKey(''); setEditing(false); setChangingPassword(false); setCurrentPassword(''); setNewPassword(''); setConfirmPassword(''); setOpen(true); void refresh(); };
   Q.useEffect(() => {
     void refresh();
@@ -1905,7 +1949,11 @@ function GrokHostConnection() {
           $.jsxs('div', { className: 'grok-host-detail', children: [$.jsx('span', { children: grokText('连接状态', 'Status') }),
             $.jsx('span', { className: 'grok-host-status', 'data-online': status.state === 'online', role: 'status', children: stateLabel })] }),
           $.jsxs('div', { className: 'grok-host-detail', children: [$.jsx('span', { children: grokText('连接方式', 'Connection') }),
-            $.jsx('span', { children: status.tailcat ? 'Tailcat' + (status.transportPath === 'relay' ? ' · ' + grokText('中继', 'Relay') : status.transportPath === 'direct' ? ' · ' + grokText('直连', 'Direct') : '') : grokText('直接连接', 'Direct') })] })] }),
+            $.jsx('span', { children: status.tailcat ? 'Tailcat' + (status.transportPath === 'relay' ? ' · ' + grokText('中继', 'Relay') : status.transportPath === 'direct' ? ' · ' + grokText('直连', 'Direct') : '') : grokText('直接连接', 'Direct') })] }),
+          $.jsxs('div', { className: 'grok-host-detail', children: [$.jsx('span', { children: grokText('配置权限', 'Config scope') }),
+            $.jsx('span', { 'data-role': localRole === 'member' ? 'member' : 'admin', children: localRole === 'member'
+              ? grokText('普通用户 · 只读继承 Host 配置', 'Member · Inherited Host config (read-only)')
+              : grokText('管理员 · 可编辑全部配置', 'Admin · Full configuration access') })] })] }),
         notice ? $.jsx('p', { className: 'grok-host-success', role: 'status', children: notice }) : null,
         error ? $.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null,
         $.jsxs('div', { className: 'grok-host-actions grok-host-paired-actions', children: [

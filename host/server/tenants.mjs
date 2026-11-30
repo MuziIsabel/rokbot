@@ -108,6 +108,7 @@ const emptyTenants = () => ({
   primaryUserId: PRIMARY_USER_ID,
   botOwners: {},
   userBoxes: {},
+  userSettings: {},
   migration: null,
 });
 
@@ -385,6 +386,34 @@ export class TenantStore {
     return out;
   }
 
+  userHostSettings(userId) {
+    const safeId = validateUserId(userId);
+    const saved = this.store.value.userSettings?.[safeId];
+    return saved && typeof saved === "object" && !Array.isArray(saved)
+      ? structuredClone(saved)
+      : {};
+  }
+
+  async saveUserHostSettings(userId, patch, allowedKeys) {
+    const safeId = validateUserId(userId);
+    check(patch && typeof patch === "object" && !Array.isArray(patch), 400, "配置格式无效");
+    let merged;
+    await this.store.mutate((state) => {
+      state.userSettings ??= {};
+      const current =
+        state.userSettings[safeId] && typeof state.userSettings[safeId] === "object"
+          ? { ...state.userSettings[safeId] }
+          : {};
+      for (const [key, value] of Object.entries(patch)) {
+        if (allowedKeys && !allowedKeys.has(key)) continue;
+        current[key] = structuredClone(value);
+      }
+      state.userSettings[safeId] = current;
+      merged = structuredClone(current);
+    });
+    return merged;
+  }
+
   async ensureUserWorkspace(userId, tenantId = DEFAULT_TENANT_ID) {
     const safeUserId = validateUserId(userId);
     const safeTenantId = validateTenantId(tenantId);
@@ -496,6 +525,9 @@ export class TenantStore {
     await this.store.mutate((state) => {
       if (state.userBoxes && Object.hasOwn(state.userBoxes, safeId)) {
         delete state.userBoxes[safeId];
+      }
+      if (state.userSettings && Object.hasOwn(state.userSettings, safeId)) {
+        delete state.userSettings[safeId];
       }
     });
     await rm(this.userDataDir(safeId), { recursive: true, force: true });

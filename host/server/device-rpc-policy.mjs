@@ -161,7 +161,6 @@ const ADMIN_METHODS = {
   settleSkillPublish: [],
   prepareSkillUnpublish: [],
   preparePluginListingUnpublish: [],
-  setHostSettings: ["pinnedAgentIds[]", "sidebarSections[].agentIds[]"],
   setBoxSecrets: [],
   getBoxSecretsStatus: [],
   carryBoxSecretsToBot: [],
@@ -231,16 +230,30 @@ const HOST_ONLY_METHODS = {
   importLocalMigrationUserMemory: [],
 };
 
+// User-scoped settings: members may update only their own personal UI/sidebar keys; Host-level
+// keys (autoReviewInstructions, localToolPermission, etc.) remain administrator-only.
+export const USER_SCOPED_HOST_SETTINGS_KEYS = Object.freeze(new Set([
+  "pinnedAgentIds",
+  "sidebarSections",
+  "userTimeZone",
+  "userTimeZoneOverride",
+]));
+
+const USER_SCOPED_METHODS = {
+  setHostSettings: ["pinnedAgentIds[]", "sidebarSections[].agentIds[]"],
+};
+
 const NO_PATHS = Object.freeze([]);
 const TABLE = new Map();
 for (const [method, paths] of Object.entries(AGENT_METHODS)) TABLE.set(method, { access: "agent", agentPaths: paths });
 for (const method of OPEN_METHODS) TABLE.set(method, { access: "open", agentPaths: NO_PATHS });
+for (const [method, paths] of Object.entries(USER_SCOPED_METHODS)) TABLE.set(method, { access: "user-scoped", agentPaths: paths });
 for (const [method, paths] of Object.entries(ADMIN_METHODS)) TABLE.set(method, { access: "admin", agentPaths: paths });
 for (const [method, paths] of Object.entries(HOST_ONLY_METHODS)) TABLE.set(method, { access: "host-only", agentPaths: paths });
 
 const UNKNOWN = Object.freeze({ access: "unknown", agentPaths: NO_PATHS });
 
-/** access: "agent" | "open" | "admin" | "host-only" | "unknown". */
+/** access: "agent" | "open" | "user-scoped" | "admin" | "host-only" | "unknown". */
 export function deviceRpcPolicy(method) {
   return TABLE.get(method) ?? UNKNOWN;
 }

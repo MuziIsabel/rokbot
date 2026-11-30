@@ -127,8 +127,10 @@ function disposeWorkspace() {
   mainWindow = null;
 }
 function connectionStatus() {
+  const role = config?.user?.role ?? null;
   return { paired: Boolean(config), connected: Boolean(transport && config), server: config?.address ?? config?.server,
     tailcat: config?.tailcat === true, transportPath: transport?.tunnel?.status.path ?? 'direct',
+    ...(role ? { role, hostConfigReadOnly: role === 'member' } : {}),
     state: transport && config ? gateway?.getState() ?? 'connecting' : 'disconnected',
     profile: config ? accountProfile?.current() ?? null : null, error: connectionError };
 }
@@ -666,7 +668,11 @@ ipcMain.handle('rokbot-local:change-password', async (event, payload) => {
   const newPassword = typeof payload?.newPassword === 'string' ? payload.newPassword : '';
   return gateway.request('/local/account/password', { currentPassword, newPassword }, AbortSignal.timeout(15000), 'POST');
 });
-ipcMain.on('rokbot-local:open-management', event => { if (trusted(event, mainWindow) && config) void shell.openExternal(`${config.server}/admin`); });
+ipcMain.on('rokbot-local:open-management', event => {
+  if (!trusted(event, mainWindow) || !config) return;
+  if (config.user?.role === 'member') return;
+  void shell.openExternal(`${config.server}/admin`);
+});
 ipcMain.handle('rokbot-local:update-profile', async (event, args) => {
   if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
   if (typeof args?.id !== 'string' || !args.profile || Object.entries(args.profile).some(([key, value]) => !['title', 'description'].includes(key) || typeof value !== 'string')) throw new Error('Invalid Bot profile');

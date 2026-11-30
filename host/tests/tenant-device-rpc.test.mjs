@@ -325,6 +325,34 @@ test("a member's device cannot reach another user's Bot through /api, /avatars o
     assert.equal((await call(method, adminToken, {})).status, 200, `admin must be able to call ${method}`);
   }
 
+  // setHostSettings is open to members for their own user-scoped keys, while Host-level keys stay read-only (403).
+  await refused("setHostSettings", bobToken, { autoReviewInstructions: { isEnabled: false } }, 403);
+  await refused("setHostSettings", bobToken, { localToolPermission: "always" }, 403);
+  await refused("setHostSettings", bobToken, { pinnedAgentIds: [AGENT_A] }, 404);
+  const bobPinSave = await call("setHostSettings", bobToken, {
+    pinnedAgentIds: [AGENT_B],
+    userTimeZone: "Asia/Shanghai",
+  });
+  assert.equal(bobPinSave.status, 200);
+  assert.deepEqual(bobPinSave.json.pinnedAgentIds, [AGENT_B]);
+  assert.equal(bobPinSave.json.userTimeZone, "Asia/Shanghai");
+  assert.equal(reached("setHostSettings").length, 0, "member setHostSettings must be stored per-user and never mutate core Host settings");
+  const bobAfterSave = (await call("getHostSettings", bobToken)).json;
+  assert.deepEqual(bobAfterSave.pinnedAgentIds, [AGENT_B]);
+  assert.equal(bobAfterSave.userTimeZone, "Asia/Shanghai");
+  const adminAfterBobSave = (await call("getHostSettings", adminToken)).json;
+  assert.equal(adminAfterBobSave.userTimeZone, undefined, "member personal settings must not leak to admin");
+
+  // /local/status reports role and hostConfigReadOnly for role-based client rendering.
+  const bobLocalStatus = await (await fetch(`${origin}/local/status`, { headers: { authorization: `Bearer ${bobToken}` } })).json();
+  assert.equal(bobLocalStatus.role, "member");
+  assert.equal(bobLocalStatus.isAdmin, false);
+  assert.equal(bobLocalStatus.hostConfigReadOnly, true);
+  const adminLocalStatus = await (await fetch(`${origin}/local/status`, { headers: { authorization: `Bearer ${adminToken}` } })).json();
+  assert.equal(adminLocalStatus.role, "admin");
+  assert.equal(adminLocalStatus.isAdmin, true);
+  assert.equal(adminLocalStatus.hostConfigReadOnly, false);
+
   // A method this Host's table does not list: refused for a member, still forwarded for an administrator.
   await refused("methodAFutureBasePackageAdds", bobToken, { anything: true }, 404);
   assert.equal((await call("methodAFutureBasePackageAdds", adminToken, {})).status, 200);

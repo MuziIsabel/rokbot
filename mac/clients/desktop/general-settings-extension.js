@@ -56,11 +56,22 @@ function RokHostConnection() {
   const [changingPassword, setChangingPassword] = Q.useState(false);
   const [currentPassword, setCurrentPassword] = Q.useState(''), [newPassword, setNewPassword] = Q.useState(''), [confirmPassword, setConfirmPassword] = Q.useState('');
   const [notice, setNotice] = Q.useState('');
+  const [localRole, setLocalRole] = Q.useState(null);
   const [busy, setBusy] = Q.useState(false), [error, setError] = Q.useState(''), [status, setStatus] = Q.useState(null);
   const input = Q.useRef(null), submitting = Q.useRef(false), composing = Q.useRef(false), editingRef = Q.useRef(false);
   editingRef.current = editing;
-  const applyStatus = value => { setStatus(value); if (!editingRef.current && !submitting.current) { setTailcat(value.tailcat === true); if (value.server) setServer(value.server); } };
-  const refresh = () => window.localBot.connectionStatus().then(applyStatus).catch(failure => setError(failure.message));
+  const applyStatus = value => {
+    setStatus(value);
+    if (value?.role) setLocalRole(value.role);
+    if (!editingRef.current && !submitting.current) { setTailcat(value.tailcat === true); if (value.server) setServer(value.server); }
+  };
+  const refresh = () => {
+    const req = window.localBot.connectionStatus().then(applyStatus).catch(failure => setError(failure.message));
+    if (typeof window.localBot.getLocalStatus === 'function') {
+      void window.localBot.getLocalStatus().then(res => { if (res?.role) setLocalRole(res.role); }).catch(() => {});
+    }
+    return req;
+  };
   const request = () => { window.__rokLocalConnectionRequested = false; window.__grokLocalConnectionRequested = false; setError(''); setNotice(''); setKey(''); setEditing(false); setChangingPassword(false); setCurrentPassword(''); setNewPassword(''); setConfirmPassword(''); setOpen(true); void refresh(); };
   Q.useEffect(() => {
     void refresh();
@@ -161,7 +172,11 @@ function RokHostConnection() {
           l.jsxs('div', { className: 'rok-host-detail', children: [l.jsx('span', { children: rokText('连接状态', 'Status') }),
             l.jsx('span', { className: 'rok-host-status', 'data-online': status.state === 'online', role: 'status', children: stateLabel })] }),
           l.jsxs('div', { className: 'rok-host-detail', children: [l.jsx('span', { children: rokText('连接方式', 'Connection') }),
-            l.jsx('span', { children: status.tailcat ? 'Tailcat' + (status.transportPath === 'relay' ? ' · ' + rokText('中继', 'Relay') : status.transportPath === 'direct' ? ' · ' + rokText('直连', 'Direct') : '') : rokText('直接连接', 'Direct') })] })] }),
+            l.jsx('span', { children: status.tailcat ? 'Tailcat' + (status.transportPath === 'relay' ? ' · ' + rokText('中继', 'Relay') : status.transportPath === 'direct' ? ' · ' + rokText('直连', 'Direct') : '') : rokText('直接连接', 'Direct') })] }),
+          l.jsxs('div', { className: 'rok-host-detail', children: [l.jsx('span', { children: rokText('配置权限', 'Config scope') }),
+            l.jsx('span', { 'data-role': localRole === 'member' ? 'member' : 'admin', children: localRole === 'member'
+              ? rokText('普通用户 · 只读继承 Host 配置', 'Member · Inherited Host config (read-only)')
+              : rokText('管理员 · 可编辑全部配置', 'Admin · Full configuration access') })] })] }),
         notice ? l.jsx('p', { role: 'status', style: { color: '#62ad87', margin: 0, fontSize: 13 }, children: notice }) : null,
         error ? l.jsx('p', { className: 'rok-host-error', role: 'alert', children: error }) : null,
         l.jsxs('div', { className: 'rok-host-actions rok-host-paired-actions', children: [

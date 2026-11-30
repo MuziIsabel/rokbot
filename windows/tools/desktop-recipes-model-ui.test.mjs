@@ -1182,3 +1182,41 @@ test('RokUsageSettings reports a failed read and stays hidden without the bridge
   older.mount(older.JSX.jsx(WithoutBridge, {}));
   assert.equal(collectText(older.getTree()), '');
 });
+
+test('RokModelSettings and RokModelConfigModal render read-only inherited view for members and editable view for admins', async t => {
+  const memberHarness = createReactTestHarness();
+  t.after(() => memberHarness.unmount());
+  let modelConfigCalls = 0;
+  const memberLocalBot = {
+    locale: 'en-US',
+    onConnectionChanged: () => () => {},
+    getLocalStatus: async () => ({
+      ok: true,
+      role: 'member',
+      isAdmin: false,
+      hostConfigReadOnly: true,
+      canConfigureModel: false,
+      needsModel: false,
+    }),
+    getModelConfig: async () => {
+      modelConfigCalls += 1;
+      return { ok: false, status: 403 };
+    },
+    openManagement: () => {},
+  };
+  const { RokModelSettings: MemberSettings, RokModelConfigModal: MemberModal } = await loadExtensionsInVm(memberHarness, memberLocalBot);
+  memberHarness.mount(memberHarness.JSX.jsx(MemberSettings, {}));
+  await memberHarness.waitFor(tree => collectText(tree).includes('View inherited config'));
+  assert.equal(modelConfigCalls, 0, 'member view must not call getModelConfig');
+  memberHarness.unmount();
+
+  const modalHarness = createReactTestHarness();
+  t.after(() => modalHarness.unmount());
+  const { RokModelConfigModal: MemberModalOnly } = await loadExtensionsInVm(modalHarness, memberLocalBot);
+  modalHarness.mount(modalHarness.JSX.jsx(MemberModalOnly, { open: true, onOpenChange: () => {} }));
+  await modalHarness.waitFor(tree => findNodes(tree, n => n.props?.['data-inherited-readonly'] === 'true').length > 0);
+  const modalText = collectText(modalHarness.getTree());
+  assert.match(modalText, /Read-only inherited Host configuration/);
+  assert.equal(modalText.includes('Open Host Admin'), false, 'members must not be shown Open Host Admin');
+  assert.equal(modalText.includes('Add provider'), false, 'members must not see editable provider controls');
+});

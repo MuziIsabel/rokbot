@@ -111,6 +111,7 @@ import {
   agentRefsIn,
   attachmentPathMethods,
   deviceRpcPolicy,
+  USER_SCOPED_HOST_SETTINGS_KEYS,
 } from "./device-rpc-policy.mjs";
 import { scopeEventFrame, scopeHostSettingsForUser } from "./event-frame-filter.mjs";
 import { readJson } from "./storage.mjs";
@@ -1660,6 +1661,8 @@ export async function createSelfHostServer(options = {}) {
         pairedWith: found.pairedWith ?? null,
         userId: found.userId,
         role: found.role,
+        isAdmin: found.role === "admin",
+        hostConfigReadOnly: found.role !== "admin",
         hostVersion,
         defaultMachineId: resolveDefaultMachineId(),
         deviceId: found.id,
@@ -2130,6 +2133,22 @@ export async function createSelfHostServer(options = {}) {
       assertOwnedAgents(
         rpcPolicy.access === "unknown" ? agentRefsByKeyName(rpcMethod, input) : agentRefsIn(input, rpcPolicy.agentPaths),
       );
+      if (rpcMethod === "setHostSettings" && found.role !== "admin") {
+        check(input && typeof input === "object" && !Array.isArray(input), 400, "配置格式无效");
+        const keys = Object.keys(input);
+        check(
+          keys.length > 0 && keys.every((k) => USER_SCOPED_HOST_SETTINGS_KEYS.has(k)),
+          403,
+          "普通用户仅可修改个人配置，Host 级配置只读",
+        );
+        const saved = await tenants.saveUserHostSettings(callerId, input, USER_SCOPED_HOST_SETTINGS_KEYS);
+        const hostBase = await internalHostClient(hostUrl, internalToken)("getHostSettings", {}).catch(() => ({}));
+        const merged = scopeHostSettingsForUser(
+          { ...(hostBase && typeof hostBase === "object" ? hostBase : {}), ...saved },
+          (id) => canAccessAgent(userId, id),
+        );
+        return sendJson(response, 200, merged);
+      }
       if (attachmentPathMethods.has(rpcMethod) && input?.path !== undefined) {
         const named = agentIdsInAttachmentPath(input.path);
         check(named !== null, 400, "附件地址无效");
@@ -2254,7 +2273,17 @@ export async function createSelfHostServer(options = {}) {
         if (rpcMethod === "listAllAutomations" && Array.isArray(value)) {
           return value.filter((item) => typeof item?.agentId === "string" && canSee(item.agentId));
         }
-        if (rpcMethod === "getHostSettings") return scopeHostSettingsForUser(value, canSee);
+        if (rpcMethod === "getHostSettings") {
+          const base = scopeHostSettingsForUser(value, canSee);
+          const overrides = tenants.userHostSettings(callerId);
+          if (overrides && Object.keys(overrides).length > 0) {
+            return scopeHostSettingsForUser(
+              { ...(base && typeof base === "object" ? base : {}), ...overrides },
+              canSee,
+            );
+          }
+          return base;
+        }
         if (rpcMethod === "countAgents" && typeof value === "number") {
           return callerId === tenants.primaryUserId
             ? Math.max(0, value - tenants.agentCountOwnedByOthers(callerId))
