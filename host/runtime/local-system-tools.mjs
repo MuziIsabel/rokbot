@@ -32,7 +32,7 @@ function gib(bytes) {
 }
 
 /** Collect redacted runtime, storage, and capability diagnostics for local Host tools. */
-export async function gatherRedactedSystemInfo({ dataDir, session, tm, mcpExt }) {
+export async function gatherRedactedSystemInfo({ dataDir, session, tm, mcpExt, canReach = () => true, notesDir }) {
   const mem = process.memoryUsage();
   const [load1, load5, load15] = loadavg();
   const runtime = {
@@ -62,14 +62,15 @@ export async function gatherRedactedSystemInfo({ dataDir, session, tm, mcpExt })
       disk = { available: false };
     }
   }
-  const notesRoot = resolveNotesDir({ dataDir });
+  const notesRoot = resolveNotesDir({ dataDir, notesDir });
   const storage = {
     disk,
     noteCount: notesRoot ? countFiles(notesRoot, (name) => /\.(md|txt|json|ya?ml)$/i.test(name)) : 0,
     canvasCount: dataDir ? countFiles(join(dataDir, 'canvases'), (name) => name === 'meta.json') : 0,
   };
 
-  const agents = tm?.roster?.listAgentsSync?.() ?? [];
+  // Counted for the Bot's user: the roster is the whole Host's.
+  const agents = (tm?.roster?.listAgentsSync?.() ?? []).filter((a) => canReach(a?.id));
   const routines = session?.automations?.list?.() ?? [];
   const mcpServersRaw = (await mcpExt?.management?.listServers?.().catch?.(() => [])) ?? [];
   const mcpServers = mcpServersRaw.map((srv) => ({
@@ -91,7 +92,7 @@ export async function gatherRedactedSystemInfo({ dataDir, session, tm, mcpExt })
 }
 
 /** Create the HostSystemInfo tool. */
-export function createLocalSystemTools({ library, dataDir, session, tm, mcpExt }) {
+export function createLocalSystemTools({ library, dataDir, session, tm, mcpExt, canReach = () => true, notesDir }) {
   const infoTool = makeLocalHarnessTool(library, {
     name: 'HostSystemInfo',
     description:
@@ -113,7 +114,7 @@ export function createLocalSystemTools({ library, dataDir, session, tm, mcpExt }
       if (!['all', 'runtime', 'storage', 'capabilities'].includes(section)) {
         throw new Error(`Invalid section "${section}". Expected all, runtime, storage, or capabilities.`);
       }
-      const info = await gatherRedactedSystemInfo({ dataDir, session, tm, mcpExt });
+      const info = await gatherRedactedSystemInfo({ dataDir, session, tm, mcpExt, canReach, notesDir });
       const lines = [];
       if (section === 'all' || section === 'runtime') {
         const r = info.runtime;

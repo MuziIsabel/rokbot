@@ -47,7 +47,7 @@ import {
 import { installAutoCompaction } from './auto-compaction.mjs';
 import { isSummarizingAgent } from './host-summarize.mjs';
 import { Models } from '../server/models.mjs';
-import { readAgentOwnerSync } from '../server/tenants.mjs';
+import { PRIMARY_USER_ID, VALID_USER_ID_RE, readAgentOwnerSync } from '../server/tenants.mjs';
 
 const patchedLibraries = new WeakSet();
 
@@ -167,7 +167,7 @@ function agentInboundWakeText(message) {
  * SendToAgent transport for the local runner: teammates on this Host are delivered
  * locally and woken; only federation `peer:` addresses go to the remote Host service.
  */
-export function createAgentMessageSender({ tm, fromAgentId, federation }) {
+export function createAgentMessageSender({ tm, fromAgentId, federation, canReach = () => true }) {
   return async function sendToAgent(toAgentId, text, images, priority) {
     const targetId = typeof toAgentId === 'string' ? toAgentId.trim() : '';
     const attached = Array.isArray(images) && images.length > 0 ? images : undefined;
@@ -182,7 +182,8 @@ export function createAgentMessageSender({ tm, fromAgentId, federation }) {
     }
 
     const roster = tm.roster?.listAgentsSync?.() ?? [];
-    const target = roster.find((agent) => agent.id === targetId);
+    // A Bot of another user of this Host is answered exactly like an id nobody has.
+    const target = roster.find((agent) => agent.id === targetId && canReach(agent.id));
     if (!target || target.isGroup || tm.sessions?.isAgentGone?.(targetId)) {
       return `No teammate with id ${targetId || '(empty)'} on this Host. Use an id from your teammates list.`;
     }
@@ -766,6 +767,13 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const userMemory = agentOwnerId
     ? createLocalUserMemoryStore(library, sandRoot, { userId: agentOwnerId })
     : (memoryExt?.userMemory ?? createLocalUserMemoryStore(library, sandRoot, { agentId }));
+  // The core keeps one roster for the whole Host. Every tool of this Bot that looks at other Bots
+  // (teammates, messages, transcripts, activity, group chats) sees only its owner's. Without the
+  // gateway's ownership mirror there are no users and every Bot is the one user's.
+  const canReachAgent = agentOwnerId
+    ? (id) => readAgentOwnerSync(sandRoot, id) === agentOwnerId
+    : () => true;
+  const ownedByPrimaryUser = !agentOwnerId || agentOwnerId === PRIMARY_USER_ID;
 
   const baseGates = typeof pt.defaultSandRunnerGates === 'function'
     ? pt.defaultSandRunnerGates('local-host')
@@ -904,10 +912,10 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     agentId, dataDir, session, tm, mcpExt,
   });
   const trackedTasks = agentDir ? createLocalTrackedTasksPort({ library, agentDir }) : undefined;
-  const agentManagement = createLocalAgentManagementPort({ tm, dataDir });
-  const { messagingGroupBots, messagingGroupRead, messagingGroupPost } = createLocalGroupChatPorts({ tm, agentId });
-  const transcriptReader = createLocalTranscriptReaderPort({ tm, session, agentId });
-  const agentActivity = createLocalAgentActivityPort({ tm, agentId });
+  const agentManagement = createLocalAgentManagementPort({ tm, dataDir, canReach: canReachAgent, hostLists: ownedByPrimaryUser });
+  const { messagingGroupBots, messagingGroupRead, messagingGroupPost } = createLocalGroupChatPorts({ tm, agentId, canReach: canReachAgent });
+  const transcriptReader = createLocalTranscriptReaderPort({ tm, session, agentId, canReach: canReachAgent });
+  const agentActivity = createLocalAgentActivityPort({ tm, agentId, canReach: canReachAgent });
   const boxHandoff = createLocalBoxHandoffPort({ sessionExt });
   const userForm = createLocalUserFormPort({ sessionExt });
   const botFileCopy = createLocalBotFileCopyPort({ dataDir, agentId, remoteBox, library });
@@ -915,13 +923,20 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const effortTool = createLocalEffortToolPort({ session });
   // Local canvases replace the official cloud canvas service (WriteCanvas & co.).
   const canvasTools = dataDir ? createLocalCanvasTools({ library, dataDir, agentId }).tools : [];
-  const notesTools = (dataDir || process.env.ROKBOT_NOTES_DIR) ? createLocalNotesTools({ library, dataDir }).tools : [];
+  // Notes are the user's, not the Host's: the primary user keeps <dataDir>/notes (or ROKBOT_NOTES_DIR),
+  // every other user's Bots get a folder of their own.
+  const notesDir = ownedByPrimaryUser || !dataDir || !VALID_USER_ID_RE.test(agentOwnerId)
+    ? undefined
+    : join(resolve(dataDir), 'tenants', agentOwnerId, 'notes');
+  const notesTools = ownedByPrimaryUser
+    ? ((dataDir || process.env.ROKBOT_NOTES_DIR) ? createLocalNotesTools({ library, dataDir }).tools : [])
+    : (notesDir ? createLocalNotesTools({ library, dataDir, notesDir }).tools : []);
   const routineTools = createLocalRoutineTools({
     library,
     session,
     defaultTimeZone: settingsExt?.getUserTimeZone?.(),
   }).tools;
-  const systemTools = createLocalSystemTools({ library, dataDir, session, tm, mcpExt }).tools;
+  const systemTools = createLocalSystemTools({ library, dataDir, session, tm, mcpExt, canReach: canReachAgent, notesDir }).tools;
   // Read-only CurrentModel: the model (or fallback) that actually served this runner's latest call,
   // plus the configured route for the next turns from the same live routing object inference uses.
   const servedModels = createServedModelTracker();
@@ -1088,7 +1103,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     ),
     agentDirectory: () => {
       const local = (tm.roster?.listAgentsSync?.() ?? [])
-        .filter((a) => a.id !== agentId && !a.isGroup)
+        .filter((a) => a.id !== agentId && !a.isGroup && canReachAgent(a.id))
         .map(({ id, name, description }) => ({ id, name, description }));
       const remote = federationExt?.directory?.(agentId) ?? [];
       return [...local, ...remote];
@@ -1099,7 +1114,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
       }),
       resolveRules: async () => (await skillsExt?.resolveTeamRules?.()) ?? [],
     },
-    sendToAgent: createAgentMessageSender({ tm, fromAgentId: agentId, federation: federationExt }),
+    sendToAgent: createAgentMessageSender({ tm, fromAgentId: agentId, federation: federationExt, canReach: canReachAgent }),
     transport,
   });
   // Record who started each run; ProposeModelChange refuses outside a client-sent user turn.

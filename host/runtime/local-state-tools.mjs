@@ -1022,14 +1022,21 @@ export function createLocalTrackedTasksPort({ library, agentDir }) {
   };
 }
 
-/** Local `agentManagement` port backing ListSections, CreateAgent, UpdateAgent, SetPrimaryBot. */
-export function createLocalAgentManagementPort({ tm, dataDir }) {
+/**
+ * Local `agentManagement` port backing ListSections, CreateAgent, UpdateAgent, SetPrimaryBot.
+ *
+ * `canReach(agentId)` says whether a Bot belongs to this Bot's user. `hostLists` is false for a
+ * Bot of any user but the primary one: the sidebar sections and the primary Bot are single files
+ * for the whole Host and stay the primary user's, and a Bot created here would get no owner
+ * record (the gateway writes those), which makes it the primary user's too.
+ */
+export function createLocalAgentManagementPort({ tm, dataDir, canReach = () => true, hostLists = true }) {
   const sectionsPath = dataDir ? join(dataDir, 'sidebar-sections.json') : null;
   const primaryBotPath = dataDir ? join(dataDir, 'primary-bot.json') : null;
 
   return {
     async listSections() {
-      if (!sectionsPath) return [];
+      if (!sectionsPath || !hostLists) return [];
       const stored = readJsonFileSync(sectionsPath, []);
       const list = Array.isArray(stored) ? stored : (Array.isArray(stored?.sections) ? stored.sections : []);
       return list
@@ -1037,6 +1044,9 @@ export function createLocalAgentManagementPort({ tm, dataDir }) {
         .map((s) => ({ id: s.id, name: s.name }));
     },
     async create({ name, description, sectionId }) {
+      if (!hostLists) {
+        throw new Error('Creating a Bot from a conversation is not available for this account. Ask the user to create it in the app.');
+      }
       const cleanName = String(name ?? '').trim() || 'Assistant';
       const cleanDesc = String(description ?? '').trim();
       if (typeof tm.sessionStore?.createSession === 'function') {
@@ -1061,13 +1071,14 @@ export function createLocalAgentManagementPort({ tm, dataDir }) {
       return { id: created.agent.id, name: created.agent.name };
     },
     async update(targetId, patch) {
+      if (!canReach(targetId)) return null;
       const updated = await tm.agentLifecycle?.updateAgent?.(targetId, patch);
       if (!updated) return null;
       return { id: updated.id, name: updated.name };
     },
     async setPrimaryBot(targetId) {
       const agents = tm.roster?.listAgentsSync?.() ?? [];
-      const target = agents.find((a) => a.id === targetId && !a.isGroup);
+      const target = hostLists ? agents.find((a) => a.id === targetId && !a.isGroup && canReach(a.id)) : null;
       if (!target) {
         return { kind: 'refused', reason: 'not_owner' };
       }
@@ -1105,8 +1116,9 @@ function isSpokenTranscriptEntry(entry) {
 }
 
 /** Local group chat ports backing ListGroupBots, ReadGroupChat, PostToGroupChat, RemoveGroupBot. */
-export function createLocalGroupChatPorts({ tm, agentId }) {
-  const listGroups = () => (tm.roster?.listAgentsSync?.() ?? []).filter((a) => a.isGroup);
+export function createLocalGroupChatPorts({ tm, agentId, canReach = () => true }) {
+  // Every lookup below goes through this list, so a group of another user is simply not found.
+  const listGroups = () => (tm.roster?.listAgentsSync?.() ?? []).filter((a) => a.isGroup && canReach(a.id));
   const groupMemberIds = (groupId) => {
     try {
       const dir = tm.sessionStore?.getAgentDir?.(groupId);
@@ -1116,7 +1128,7 @@ export function createLocalGroupChatPorts({ tm, agentId }) {
       return [];
     }
   };
-  const agentNameById = (id) => tm.roster?.listAgentsSync?.()?.find((a) => a.id === id)?.name ?? id;
+  const agentNameById = (id) => tm.roster?.listAgentsSync?.()?.find((a) => a.id === id && canReach(a.id))?.name ?? id;
 
   const messagingGroupBots = {
     async list() {
@@ -1219,8 +1231,11 @@ export function createLocalGroupChatPorts({ tm, agentId }) {
 }
 
 /** Local `transcriptReader` port backing ReadTranscript and SearchTranscripts. */
-export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
-  const listAgents = () => tm.roster?.listAgentsSync?.() ?? [];
+export function createLocalTranscriptReaderPort({ tm, session, agentId, canReach = () => true }) {
+  // The Bots whose transcripts this Bot may read: its user's. A transcript of anyone else's Bot is
+  // answered as one that does not exist, by id as well as by name.
+  const listAgents = () => (tm.roster?.listAgentsSync?.() ?? []).filter((a) => canReach(a.id));
+  const readable = (id) => id === agentId || listAgents().some((a) => a.id === id);
   const resolveAgentId = (target) => {
     if (!target || target.kind === 'self') return agentId;
     if (target.kind === 'session') return target.sessionId;
@@ -1263,7 +1278,7 @@ export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
   const openSpoken = async (_ctx, target) => {
     const targetId = resolveAgentId(target);
     if (!targetId) return { kind: 'refused', message: 'Unknown transcript target.' };
-    if (targetId !== agentId && !listAgents().some((a) => a.id === targetId)) {
+    if (!readable(targetId)) {
       return { kind: 'refused', message: `No transcript found for ${targetId}.` };
     }
     return {
@@ -1333,6 +1348,7 @@ export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
     async searchTranscript(_ctx, target, req) {
       const targetId = resolveAgentId(target);
       if (!targetId) return { kind: 'refused', message: 'Unknown transcript target.' };
+      if (!readable(targetId)) return { kind: 'refused', message: `No transcript found for ${targetId}.` };
       const { hits, searched } = await searchInAgent(targetId, req);
       return searchOutcome(hits, req.limit ?? 10, searched, labelFor(targetId));
     },
@@ -1353,10 +1369,10 @@ export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
 }
 
 /** Local `agentActivity` port backing ReadAgentActivity. */
-export function createLocalAgentActivityPort({ tm, agentId }) {
+export function createLocalAgentActivityPort({ tm, agentId, canReach = () => true }) {
   return {
     async readOwnedAgentActivity({ sinceHours = 24, maxAgents = 10, excerptChars = 600 }) {
-      const others = (tm.roster?.listAgentsSync?.() ?? []).filter((a) => a.id !== agentId && !a.isGroup);
+      const others = (tm.roster?.listAgentsSync?.() ?? []).filter((a) => a.id !== agentId && !a.isGroup && canReach(a.id));
       if (others.length === 0) return { kind: 'unavailable' };
       const cutoff = Date.now() - sinceHours * 3600 * 1000;
       const summaries = [];
