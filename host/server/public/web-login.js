@@ -82,6 +82,34 @@ $('#web-logout').addEventListener('click', async () => {
   try { await call('/web/api/logout', {}); location.reload(); }
   catch (error) { note(error.message); $('#web-logout').disabled = false; }
 });
+const pwForm = $('#web-password-form'), pwMsg = $('#web-password-message');
+const sayPw = text => { if (!pwMsg) return; pwMsg.textContent = text; pwMsg.hidden = !text; };
+$('#web-password-toggle')?.addEventListener('click', () => {
+  if (!pwForm) return;
+  pwForm.hidden = !pwForm.hidden;
+  sayPw('');
+  if (!pwForm.hidden) $('#web-current-password')?.focus();
+});
+pwForm?.addEventListener('submit', async event => {
+  event.preventDefault();
+  const currentPassword = $('#web-current-password')?.value || '';
+  const newPassword = $('#web-new-password')?.value || '';
+  const confirmPassword = $('#web-confirm-password')?.value || '';
+  if (newPassword !== confirmPassword) { sayPw(t('两次输入的新密码不一致。')); return; }
+  const submitBtn = $('#web-password-submit');
+  if (submitBtn) submitBtn.disabled = true;
+  sayPw('');
+  try {
+    await call('/web/api/password', { currentPassword, newPassword });
+    pwForm.reset();
+    pwForm.hidden = true;
+    note(t('密码已更新，下次登录请使用新密码。'));
+  } catch (error) {
+    sayPw(error.message);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+});
 $('#web-open').href = next();
 
 const insecure = location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);

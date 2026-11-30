@@ -36,7 +36,17 @@
         </form>
         <section id="web-paired" class="web-paired" hidden>
           <p id="web-device" class="web-device"></p>
-          <div class="web-actions"><button id="web-logout" class="btn" type="button">退出登录</button><a id="web-open" class="btn btn-primary" href="/web/">进入网页版</a></div>
+          <div class="web-actions"><button id="web-logout" class="btn" type="button">退出登录</button><button id="web-password-toggle" class="btn" type="button">修改密码</button><a id="web-open" class="btn btn-primary" href="/web/">进入网页版</a></div>
+          <form id="web-password-form" class="web-form" hidden style="margin-top:16px">
+            <p id="web-password-message" class="auth-bubble" role="alert" hidden></p>
+            <label class="composer"><span class="sr-only">当前密码</span><input id="web-current-password" type="password" name="currentPassword" autocomplete="current-password" maxlength="128" required placeholder="当前密码" /></label>
+            <label class="composer"><span class="sr-only">新密码</span><input id="web-new-password" type="password" name="newPassword" autocomplete="new-password" minlength="8" maxlength="128" required placeholder="新密码（至少 8 位）" /></label>
+            <div class="composer">
+              <label class="sr-only" for="web-confirm-password">确认新密码</label>
+              <input id="web-confirm-password" type="password" name="confirmPassword" autocomplete="new-password" minlength="8" maxlength="128" required placeholder="确认新密码" />
+              <button id="web-password-submit" class="send-btn icon-btn" type="submit" aria-label="保存新密码"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg></button>
+            </div>
+          </form>
         </section>
         <p id="web-status" class="web-note" role="status" hidden></p>
         <p id="web-insecure" class="web-note" hidden>这个地址没有加密（http）。网页版可以用，但语音输入、麦克风和浏览器通知需要 https 地址；在公网使用时请配置 https。</p>

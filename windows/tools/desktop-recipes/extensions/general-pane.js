@@ -1804,12 +1804,15 @@ function RokUsageSettings() {
 function GrokHostConnection() {
   const [open, setOpen] = Q.useState(false), [server, setServer] = Q.useState(''), [key, setKey] = Q.useState('');
   const [editing, setEditing] = Q.useState(false), [tailcat, setTailcat] = Q.useState(false);
+  const [changingPassword, setChangingPassword] = Q.useState(false);
+  const [currentPassword, setCurrentPassword] = Q.useState(''), [newPassword, setNewPassword] = Q.useState(''), [confirmPassword, setConfirmPassword] = Q.useState('');
+  const [notice, setNotice] = Q.useState('');
   const [busy, setBusy] = Q.useState(false), [error, setError] = Q.useState(''), [status, setStatus] = Q.useState(null);
   const input = Q.useRef(null), submitting = Q.useRef(false), composing = Q.useRef(false), editingRef = Q.useRef(false);
   editingRef.current = editing;
   const applyStatus = value => { setStatus(value); if (!editingRef.current && !submitting.current) { setTailcat(value.tailcat === true); if (value.server) setServer(value.server); } };
   const refresh = () => window.localBot.connectionStatus().then(applyStatus).catch(failure => setError(failure.message));
-  const request = () => { window.__grokLocalConnectionRequested = false; setError(''); setKey(''); setEditing(false); setOpen(true); void refresh(); };
+  const request = () => { window.__grokLocalConnectionRequested = false; setError(''); setNotice(''); setKey(''); setEditing(false); setChangingPassword(false); setCurrentPassword(''); setNewPassword(''); setConfirmPassword(''); setOpen(true); void refresh(); };
   Q.useEffect(() => {
     void refresh();
     return window.localBot.onConnectionChanged(applyStatus);
@@ -1835,10 +1838,26 @@ function GrokHostConnection() {
   };
   const disconnect = async () => {
     if (submitting.current) return;
-    submitting.current = true; setBusy(true); setError('');
+    submitting.current = true; setBusy(true); setError(''); setNotice('');
     try { await window.localBot.disconnect(); setStatus({ paired: false }); setKey(''); }
     catch (failure) { setError(failure?.message || grokText('操作失败，请重试。', 'Something went wrong. Try again.')); }
     finally { submitting.current = false; setBusy(false); }
+  };
+  const submitPasswordChange = async event => {
+    event.preventDefault();
+    if (submitting.current || !currentPassword || !newPassword) return;
+    if (newPassword !== confirmPassword) { setError(grokText('两次输入的新密码不一致。', 'New passwords do not match.')); return; }
+    submitting.current = true; setBusy(true); setError(''); setNotice('');
+    try {
+      await window.localBot.changePassword({ currentPassword, newPassword });
+      setCurrentPassword(''); setNewPassword(''); setConfirmPassword('');
+      setChangingPassword(false);
+      setNotice(grokText('密码已更新，下次登录请使用新密码。', 'Password updated. Use your new password next time you sign in.'));
+    } catch (failure) {
+      setError(failure?.message || grokText('修改密码失败，请重试。', 'Could not update password. Try again.'));
+    } finally {
+      submitting.current = false; setBusy(false);
+    }
   };
   Q.useEffect(() => { if (open && status && !status.paired) input.current?.focus(); }, [open, status?.paired]);
   const retainFocus = event => {
@@ -1863,7 +1882,17 @@ function GrokHostConnection() {
     open ? $.jsxs(L.Root, { 'aria-label': title, open: true, onOpenChange: setOpen, size: 'sm',
       className: 'grok-host-dialog', initialFocus: input, onKeyDown: retainFocus, children: [
       $.jsx('style', { children: grokConnectionStyles }), $.jsx(L.CloseButton, {}),
-      !status ? $.jsx('div', { className: 'grok-host-content', role: 'status', children: error || grokText('正在读取连接…', 'Loading connection…') }) : paired && !editing ?
+      !status ? $.jsx('div', { className: 'grok-host-content', role: 'status', children: error || grokText('正在读取连接…', 'Loading connection…') }) : paired && changingPassword ?
+      $.jsxs('form', { className: 'grok-host-content', onSubmit: submitPasswordChange, children: [
+        $.jsx('header', { children: $.jsx(L.Title, { children: grokText('修改密码', 'Change password') }) }),
+        $.jsxs('div', { className: 'grok-host-fields', children: [
+          $.jsxs('label', { children: [grokText('当前密码', 'Current password'), $.jsx('input', { className: grokInputClass, type: 'password', value: currentPassword, maxLength: 128, required: true, disabled: busy, autoComplete: 'current-password', onChange: event => setCurrentPassword(event.currentTarget.value) })] }),
+          $.jsxs('label', { children: [grokText('新密码', 'New password'), $.jsx('input', { className: grokInputClass, type: 'password', value: newPassword, minLength: 8, maxLength: 128, required: true, disabled: busy, autoComplete: 'new-password', placeholder: grokText('至少 8 位', 'At least 8 characters'), onChange: event => setNewPassword(event.currentTarget.value) })] }),
+          $.jsxs('label', { children: [grokText('确认新密码', 'Confirm new password'), $.jsx('input', { className: grokInputClass, type: 'password', value: confirmPassword, minLength: 8, maxLength: 128, required: true, disabled: busy, autoComplete: 'new-password', onChange: event => setConfirmPassword(event.currentTarget.value) })] }),
+          error ? $.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null] }),
+        $.jsxs('div', { className: 'grok-host-actions', children: [
+          $.jsx(L.Action, { type: 'button', onClick: () => { setChangingPassword(false); setError(''); }, disabled: busy, variant: 'secondary', children: grokText('取消', 'Cancel') }),
+          $.jsx(L.Action, { type: 'submit', disabled: busy || !currentPassword || newPassword.length < 8 || !confirmPassword, pending: busy, variant: 'primary', children: busy ? grokText('正在保存…', 'Saving…') : grokText('保存密码', 'Save password') })] })] }) : paired && !editing ?
       $.jsxs('section', { className: 'grok-host-content', children: [
         $.jsx('header', { children: $.jsx(L.Title, { children: title }) }),
         $.jsxs('div', { className: 'grok-host-identity', children: [
@@ -1877,9 +1906,11 @@ function GrokHostConnection() {
             $.jsx('span', { className: 'grok-host-status', 'data-online': status.state === 'online', role: 'status', children: stateLabel })] }),
           $.jsxs('div', { className: 'grok-host-detail', children: [$.jsx('span', { children: grokText('连接方式', 'Connection') }),
             $.jsx('span', { children: status.tailcat ? 'Tailcat' + (status.transportPath === 'relay' ? ' · ' + grokText('中继', 'Relay') : status.transportPath === 'direct' ? ' · ' + grokText('直连', 'Direct') : '') : grokText('直接连接', 'Direct') })] })] }),
+        notice ? $.jsx('p', { className: 'grok-host-success', role: 'status', children: notice }) : null,
         error ? $.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null,
         $.jsxs('div', { className: 'grok-host-actions grok-host-paired-actions', children: [
           $.jsx(L.Action, { type: 'button', onClick: disconnect, disabled: busy, pending: busy, variant: 'secondary', children: busy ? grokText('正在退出…', 'Disconnecting…') : grokText('退出连接', 'Disconnect') }),
+          typeof window.localBot?.changePassword === 'function' ? $.jsx(L.Action, { type: 'button', onClick: () => { setError(''); setNotice(''); setChangingPassword(true); }, variant: 'secondary', children: grokText('修改密码', 'Change password') }) : null,
           $.jsx(L.Action, { type: 'button', onClick: () => setEditing(true), variant: 'secondary', children: grokText('编辑连接', 'Edit connection') }),
           $.jsx(L.Action, { type: 'button', onClick: () => setOpen(false), variant: 'primary', children: grokText('完成', 'Done') })] })] }) :
       $.jsxs('form', { className: 'grok-host-content', onSubmit: connect, children: [

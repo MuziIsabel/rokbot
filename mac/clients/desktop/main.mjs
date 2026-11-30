@@ -660,6 +660,12 @@ ipcMain.handle('rokbot-local:disconnect', async event => {
   stopConnection(); await transport?.close(); transport = null; reportConnection(); updateMenu();
   return { ok: true };
 });
+ipcMain.handle('rokbot-local:change-password', async (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const currentPassword = typeof payload?.currentPassword === 'string' ? payload.currentPassword : '';
+  const newPassword = typeof payload?.newPassword === 'string' ? payload.newPassword : '';
+  return gateway.request('/local/account/password', { currentPassword, newPassword }, AbortSignal.timeout(15000), 'POST');
+});
 ipcMain.on('rokbot-local:open-management', event => { if (trusted(event, mainWindow) && config) void shell.openExternal(`${config.server}/admin`); });
 ipcMain.handle('rokbot-local:update-profile', async (event, args) => {
   if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');

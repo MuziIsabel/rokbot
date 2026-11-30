@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('localBot', {
   },
   pair: args => ipcRenderer.invoke('rokbot-local:pair', args),
   disconnect: () => ipcRenderer.invoke('rokbot-local:disconnect'),
+  changePassword: payload => ipcRenderer.invoke('rokbot-local:change-password', payload),
   getLocalStatus: () => ipcRenderer.invoke('rokbot-local:local-status'),
   getModelConfig: () => ipcRenderer.invoke('rokbot-local:model-get'),
   getUsage: payload => ipcRenderer.invoke('rokbot-local:usage', payload),

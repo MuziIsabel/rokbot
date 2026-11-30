@@ -1838,6 +1838,13 @@ export async function createSelfHostServer(options = {}) {
       await revokeDevice(found.id);
       return sendJson(response, 200, { ok: true, deviceId: found.id });
     }
+    if (request.method === "POST" && path === "/local/account/password") {
+      const found = device(request, web);
+      limiter.check(`change-password:${found.userId}`, 10);
+      const { currentPassword, newPassword } = await jsonBody(request, 4096);
+      await auth.changePassword(found.userId, currentPassword, newPassword);
+      return sendJson(response, 200, { ok: true });
+    }
     if (request.method === "GET" && path === "/local/computers") {
       device(request);
       const status = options.computers?.() ?? { available: false, computers: [] }, computers = new Map(status.computers.map(item => [item.id, item]));

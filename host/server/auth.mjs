@@ -404,6 +404,56 @@ export class Auth {
     return { user: updated, revokedDeviceIds };
   }
 
+  /**
+   * Self-service password change for any active user (admin or member).
+   * Requires verifying the current password before applying the new one.
+   * Invalidates existing console sessions and unredeemed pairing codes for the user.
+   */
+  async changePassword(userId, currentPassword, newPassword) {
+    validateUserId(userId);
+    check(
+      typeof currentPassword === "string" && currentPassword.length > 0,
+      400,
+      "请输入当前密码",
+    );
+    check(this.initialized, 409, "请先设置管理员");
+    const target = this._rawUser(userId);
+    const savedHash = target
+      ? target.disabled
+        ? null
+        : target.passwordHash
+      : userId === PRIMARY_USER_ID
+        ? this.store.value.admin
+        : null;
+    check(savedHash, 404, "用户不存在或已禁用");
+    check(
+      await verifyPassword(currentPassword, savedHash),
+      401,
+      "当前密码不正确",
+    );
+    const nextHash = await passwordHash(newPassword);
+    let updated = null;
+    await this.store.mutate((state) => {
+      state.users ??= [];
+      const row = state.users.find((u) => u && u.id === userId);
+      const now = new Date().toISOString();
+      if (row) {
+        check(!row.disabled, 403, "账号已被禁用");
+        row.passwordHash = nextHash;
+        row.updatedAt = now;
+        if (row.isPrimary) state.admin = nextHash;
+        updated = publicUser(row);
+      } else if (userId === PRIMARY_USER_ID && state.admin) {
+        state.admin = nextHash;
+      } else {
+        check(false, 404, "用户不存在");
+      }
+      state.sessions = state.sessions.filter((s) => ownerOf(s) !== userId);
+      state.pairing = state.pairing.filter((p) => ownerOf(p) !== userId);
+    });
+    return { ok: true, user: updated };
+  }
+
   async deleteUser(id, { actorId = null } = {}) {
     validateUserId(id);
     check(id !== actorId, 400, "不能删除当前登录账号");

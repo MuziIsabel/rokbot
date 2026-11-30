@@ -365,3 +365,112 @@ test("deleting a user whose Bots the core fails to delete leaves them nobody's, 
   assert.equal(server.tenants.ownerOf(carolBot), null);
   assert.equal(coreState.agents.has(carolBot), false);
 });
+
+test("self-service password change requires the old password, works over device and web routes, and invalidates the old password", { skip }, async (t) => {
+  const { server, origin, adminCookie, consoleReq } = await boot(t);
+  const webOrigin = `http://127.0.0.1:${server.webServer.address().port}`;
+  await server.webClient.setEnabled(true).catch(() => {});
+
+  const alice = (await consoleReq(adminCookie, "POST", "/admin/api/users", {
+    username: "alice", displayName: "Alice", password: "alice-old-pass-123", role: "member",
+  })).json.user;
+
+  const pairDesktop = async (username, password) => {
+    const body = { password, deviceName: "Alice Mac", platform: "desktop" };
+    if (username) body.username = username;
+    const res = await fetch(`${origin}/connect/pair`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, json: await res.json().catch(() => null) };
+  };
+  const paired = await pairDesktop("alice", "alice-old-pass-123");
+  assert.equal(paired.status, 201);
+  assert.equal(paired.json.user.username, "alice");
+  const aliceToken = paired.json.token;
+
+  // Wrong old password must be rejected (401) over POST /local/account/password.
+  const wrongOld = await fetch(`${origin}/local/account/password`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${aliceToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ currentPassword: "wrong-password-123", newPassword: "alice-new-pass-456" }),
+  });
+  assert.equal(wrongOld.status, 401);
+
+  // Too-short new password rejected (400).
+  const weakNew = await fetch(`${origin}/local/account/password`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${aliceToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ currentPassword: "alice-old-pass-123", newPassword: "short" }),
+  });
+  assert.equal(weakNew.status, 400);
+
+  // Valid change succeeds (200).
+  const changed = await fetch(`${origin}/local/account/password`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${aliceToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ currentPassword: "alice-old-pass-123", newPassword: "alice-new-pass-456" }),
+  });
+  assert.equal(changed.status, 200);
+  assert.equal((await changed.json()).ok, true);
+
+  // Old password no longer works; new password logs in cleanly.
+  assert.equal((await pairDesktop("alice", "alice-old-pass-123")).status, 401);
+  assert.equal((await pairDesktop("alice", "alice-new-pass-456")).status, 201);
+
+  // Web route POST /web/api/password works with browser cookie and enforces currentPassword.
+  Object.defineProperty(server.webClient, "available", { value: true, configurable: true });
+  const webDevice = await server.auth.addWebDevice("Alice Browser", { userId: alice.id });
+  const webCookie = server.webClient.sessionCookie(webDevice.token, webOrigin).split(";")[0];
+  const webHeaders = { "content-type": "application/json", "x-rokbot-web": "1", origin: webOrigin, cookie: webCookie };
+
+  const webWrong = await fetch(`${webOrigin}/web/api/password`, {
+    method: "POST",
+    headers: webHeaders,
+    body: JSON.stringify({ currentPassword: "alice-old-pass-123", newPassword: "alice-web-pass-789" }),
+  });
+  assert.equal(webWrong.status, 401);
+  assert.equal((await webWrong.json()).error, "当前密码不正确");
+
+  const webOk = await fetch(`${webOrigin}/web/api/password`, {
+    method: "POST",
+    headers: webHeaders,
+    body: JSON.stringify({ currentPassword: "alice-new-pass-456", newPassword: "alice-web-pass-789" }),
+  });
+  assert.equal(webOk.status, 200);
+
+  assert.equal((await pairDesktop("alice", "alice-new-pass-456")).status, 401);
+  assert.equal((await pairDesktop("alice", "alice-web-pass-789")).status, 201);
+
+  // Web client workspace also calls /local/account/password through the web listener.
+  const webLocalOk = await fetch(`${webOrigin}/local/account/password`, {
+    method: "POST",
+    headers: webHeaders,
+    body: JSON.stringify({ currentPassword: "alice-web-pass-789", newPassword: "alice-final-pass-000" }),
+  });
+  assert.equal(webLocalOk.status, 200);
+  await assert.rejects(
+    server.auth.pair({ username: "alice", password: "alice-web-pass-789", deviceName: "Alice Check", platform: "desktop" }),
+    (err) => err.status === 401,
+  );
+  const aliceFinal = await server.auth.pair({
+    username: "alice", password: "alice-final-pass-000", deviceName: "Alice Check", platform: "desktop",
+  });
+  assert.ok(aliceFinal.token);
+
+  // Primary admin self-service password change also keeps state.admin synced.
+  await assert.rejects(
+    server.auth.changePassword(PRIMARY_USER_ID, "wrong-admin-pass", "admin-next-pass-999"),
+    (err) => err.status === 401,
+  );
+  await server.auth.changePassword(PRIMARY_USER_ID, ADMIN_PW, "admin-next-pass-999");
+  await assert.rejects(
+    server.auth.pair({ password: ADMIN_PW, deviceName: "Admin Check", platform: "desktop" }),
+    (err) => err.status === 401,
+  );
+  const adminNext = await server.auth.pair({
+    password: "admin-next-pass-999", deviceName: "Admin Check", platform: "desktop",
+  });
+  assert.ok(adminNext.token);
+});

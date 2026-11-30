@@ -315,6 +315,7 @@ window.localBot = Object.freeze({
   checkForUpdates: () => native('update-check'),
   installUpdate: expectedVersion => native('update-install', { expectedVersion: expectedVersion ?? '' }),
   getLocalStatus: () => modelBridge.getLocalStatus(),
+  changePassword: ({ currentPassword, newPassword } = {}) => gateway.request('/local/account/password', { currentPassword, newPassword }, timeout(15000), 'POST'),
   getModelConfig: () => modelBridge.getModelConfig(),
   getUsage: payload => modelBridge.getUsage(payload),
   updateModelConfig: payload => modelBridge.updateModelConfig(payload),
