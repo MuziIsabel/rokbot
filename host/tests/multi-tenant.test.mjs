@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Auth } from "../server/auth.mjs";
 import { Library } from "../server/library.mjs";
 import { Profile } from "../server/profile.mjs";
-import { passwordHash } from "../server/security.mjs";
+import { passwordHash, RateLimit } from "../server/security.mjs";
 import {
   PRIMARY_USER_ID,
   TenantStore,
@@ -40,6 +40,7 @@ const AGENT_C = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const AGENT_UNKNOWN = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const CANVAS_A = "11111111-1111-4111-8111-111111111111";
 const CANVAS_B = "22222222-2222-4222-8222-222222222222";
+const MEMBER_CONSOLE_CLOSED = "普通用户不能登录 Host 后台，请使用客户端登录";
 const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
@@ -228,7 +229,7 @@ test("Runtime user-memory store physically isolates memory per Bot owner", async
   assert.notEqual(storeA.getLocation(), storeB.getLocation());
 });
 
-test("HTTP server enforces multi-tenant isolation, read-only host config inheritance, IDOR 404s, and path traversal blocks", {
+test("HTTP server enforces multi-tenant isolation, refuses members at the console, IDOR 404s, and path traversal blocks", {
   skip: HAS_SERVER_DEPS ? false : "host/server/node_modules not installed",
 }, async (t) => {
   const { createSelfHostServer } = await import("../server/index.mjs");
@@ -389,8 +390,11 @@ test("HTTP server enforces multi-tenant isolation, read-only host config inherit
     headers: { "content-type": "application/json", "x-rokbot-csrf": "1", origin },
     body: JSON.stringify({ username: "bob", password: "bob-password-123" }),
   });
-  assert.equal(bobLoginRes.status, 200);
-  const bobCookie = cookieFrom(bobLoginRes);
+  // Members are refused at the console: the reason, no session, no rokbot_admin cookie.
+  assert.equal(bobLoginRes.status, 403);
+  assert.equal((await bobLoginRes.json()).error, MEMBER_CONSOLE_CLOSED);
+  assert.equal(bobLoginRes.headers.get("set-cookie"), null);
+  assert.equal(server.auth.store.value.sessions.some((item) => item.userId === bobUser.id), false);
 
   // Pair devices for Admin, Bob, Carol.
   const pairForUser = async (userId, name) => {
@@ -441,13 +445,16 @@ test("HTTP server enforces multi-tenant isolation, read-only host config inherit
   const carolList = await devCall("/api/listAgents", carolDev.token, { body: {} });
   assert.deepEqual(carolList.json.map((a) => a.id), [AGENT_C]);
 
-  // 3. Verify Host-level config read-only inheritance (both admin API and device API).
-  const bobModelGet = await adminCall("/admin/api/model", { cookie: bobCookie });
-  assert.equal(bobModelGet.status, 200);
-  assert.equal(bobModelGet.json.readOnly, true);
-  assert.equal(bobModelGet.json.inheritedFrom, "host-admin");
-
+  // 3. The console is closed to members; Host-level config stays read-only for them on the device API.
+  // A member can hold a console session only if the store kept one from a build that still let
+  // members in (Auth.login without `adminOnly` mints one here). Every console route and method
+  // answers it the same way, before it looks at the request, and drops the session.
+  const memberConsoleCookie = async (username = "bob") =>
+    `rokbot_admin=${await server.auth.login(`${username}-password-123`, { username })}`;
   for (const [method, path, body] of [
+    ["GET", "/admin/api/session", undefined],
+    ["GET", "/admin/api/status", undefined],
+    ["GET", "/admin/api/model", undefined],
     ["PUT", "/admin/api/model", { defaultRoute: null }],
     ["PUT", "/admin/api/model/policy", { allowGuestModelConfig: true }],
     ["PUT", "/admin/api/notification-settings", { frequency: "task-complete" }],
@@ -464,20 +471,47 @@ test("HTTP server enforces multi-tenant isolation, read-only host config inherit
     ["GET", "/admin/api/execution", undefined],
     ["GET", "/admin/api/federation", undefined],
     ["GET", "/admin/api/updates", undefined],
+    ["GET", "/admin/api/diagnostics", undefined],
+    ["GET", "/admin/api/backup", undefined],
+    ["GET", "/admin/api/auto-approve", undefined],
+    ["PUT", "/admin/api/auto-approve", { mode: "apply" }],
+    ["GET", "/admin/api/usage", undefined],
+    ["POST", "/admin/api/pairing-keys", {}],
     ["PUT", "/admin/api/profile", { displayName: "Bob", hostName: "HijackedHost", avatarDataUrl: null }],
+    ["POST", `/admin/api/agents/${AGENT_A}/summarize`, {}],
+    ["POST", `/admin/api/agents/${AGENT_B}/summarize`, {}],
+    ["POST", `/admin/api/devices/${adminDev.deviceId}/revoke`, {}],
+    ["POST", "/admin/api/logout", {}],
   ]) {
-    const r = await adminCall(path, { method, cookie: bobCookie, body });
-    assert.equal(r.status, 403, `Expected 403 for member on ${method} ${path}, got ${r.status}`);
+    const cookie = await memberConsoleCookie();
+    const r = await adminCall(path, { method, cookie, body });
+    assert.equal(r.status, 403, `Expected 403 for a member session on ${method} ${path}, got ${r.status}`);
+    assert.equal(r.json.error, MEMBER_CONSOLE_CLOSED, `${method} ${path}`);
+    assert.match(r.headers.get("set-cookie") ?? "", /^rokbot_admin=; .*Max-Age=0/, `${method} ${path} clears the cookie`);
+    assert.equal(server.auth.sessionInfo(cookie.slice("rokbot_admin=".length)), null, `${method} ${path} drops the session`);
   }
+  // None of those requests reached its route: the Host is as the administrator left it.
+  const usersAfter = await adminCall("/admin/api/users", { cookie: adminCookie });
+  assert.deepEqual(usersAfter.json.users.map((user) => user.username).sort(), ["admin", "bob", "carol"]);
+  assert.equal((await adminCall("/admin/api/auto-approve", { cookie: adminCookie })).json.mode, "off");
+  assert.equal((await devCall("/local/status", adminDev.token, { method: "GET" })).status, 200, "the admin device was not revoked");
+  assert.equal(server.auth.pairingKeys({ userId: bobUser.id }).length, 0, "no pairing code was issued to the member");
+  // Without any console cookie the same routes are simply signed out.
+  assert.equal((await adminCall("/admin/api/model")).status, 401);
+  assert.equal((await adminCall("/admin/api/users", { method: "POST", body: { username: "evil", password: "password-123" } })).status, 401);
 
-  // Member CAN update own displayName without affecting Admin profile.
-  const bobProfilePut = await adminCall("/admin/api/profile", {
+  // Members change their own displayName through the device API; the Host name is not theirs to set.
+  assert.equal((await devCall("/local/profile", bobDev.token, {
     method: "PUT",
-    cookie: bobCookie,
     body: { displayName: "Bob Personal", avatarDataUrl: null },
-  });
-  assert.equal(bobProfilePut.status, 200);
-  assert.equal((await adminCall("/admin/api/profile", { cookie: adminCookie })).json.displayName, "本地工作区");
+  })).status, 200);
+  assert.equal((await devCall("/local/profile", bobDev.token, {
+    method: "PUT",
+    body: { displayName: "Bob Personal", hostName: "HijackedHost", avatarDataUrl: null },
+  })).status, 403);
+  const adminProfile = (await adminCall("/admin/api/profile", { cookie: adminCookie })).json;
+  assert.equal(adminProfile.displayName, "本地工作区");
+  assert.notEqual(adminProfile.hostName, "HijackedHost");
   assert.equal((await devCall("/local/profile", bobDev.token, { method: "GET" })).json.displayName, "Bob Personal");
 
   // Device-level Host config locks for member.
@@ -514,8 +548,6 @@ test("HTTP server enforces multi-tenant isolation, read-only host config inherit
     const libGet = await devCall(`/local/files?agentId=${targetId}`, bobDev.token, { method: "GET" });
     assert.equal(libGet.status, 404);
 
-    const sumRes = await adminCall(`/admin/api/agents/${targetId}/summarize`, { method: "POST", cookie: bobCookie, body: {} });
-    assert.equal(sumRes.status, 404);
   }
 
   // Own Bot library works & is isolated from others.
@@ -565,8 +597,6 @@ test("HTTP server enforces multi-tenant isolation, read-only host config inherit
   assert.equal((await devCall("/local/app-intents/SendGrokBotUserMessage", bobDev.token, {
     body: { agentId: AGENT_A, messageId: "m1", text: "hi" },
   })).status, 404);
-
-  assert.equal((await adminCall(`/admin/api/devices/${adminDev.deviceId}/revoke`, { method: "POST", cookie: bobCookie, body: {} })).status, 404);
 
   // Notifications isolation.
   await server.notifications.publish({ type: "completed", agentId: AGENT_A, title: "Admin Done", body: "secret A" });
@@ -880,6 +910,8 @@ test("Cross-user 404 consistency, complete user deletion cleanup, and concurrent
     JSON.stringify({ id: "rc", at: new Date().toISOString(), agentId: AGENT_C, reason: "default" }),
   ].join("\n") + "\n");
 
+  // The console allows five sign-ins a minute per address; the test rolls that window over itself.
+  const signInLimiter = new RateLimit();
   const server = await createSelfHostServer({
     dataDir,
     hostDataDir,
@@ -887,6 +919,7 @@ test("Cross-user 404 consistency, complete user deletion cleanup, and concurrent
     vncUrl: coreUrl,
     forkVncUrl: coreUrl,
     internalToken: "t".repeat(40),
+    rateLimit: signInLimiter,
   });
   await server.start(0, "127.0.0.1", 0);
   const origin = `http://127.0.0.1:${server.server.address().port}`;
@@ -913,11 +946,11 @@ test("Cross-user 404 consistency, complete user deletion cleanup, and concurrent
     botRoutes: { [AGENT_A]: { profileId: "prof1", effort: "medium", fallbacks: [] }, [AGENT_C]: { profileId: "prof1", effort: "medium", fallbacks: [] } },
   });
 
-  const createUser = async (username, password) => {
+  const createUser = async (username, password, role = "member") => {
     const r = await fetch(`${origin}/admin/api/users`, {
       method: "POST",
       headers: { cookie: adminCookie, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
-      body: JSON.stringify({ username, displayName: username, password, role: "member" }),
+      body: JSON.stringify({ username, displayName: username, password, role }),
     });
     assert.equal(r.status, 201);
     return (await r.json()).user;
@@ -1004,39 +1037,61 @@ test("Cross-user 404 consistency, complete user deletion cleanup, and concurrent
   }
 
   // 2. Concurrent logins + same-device account switches + disable while online.
-  const [bobLogin1, carolLogin1] = await Promise.all([
-    fetch(`${origin}/admin/api/login`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-rokbot-csrf": "1", origin },
-      body: JSON.stringify({ username: "bob", password: "bob-password-123" }),
-    }),
-    fetch(`${origin}/admin/api/login`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-rokbot-csrf": "1", origin },
-      body: JSON.stringify({ username: "carol", password: "carol-password-123" }),
-    }),
-  ]);
-  const bobCookie1 = cookieFrom(bobLogin1);
-  const carolCookie1 = cookieFrom(carolLogin1);
-  const [bobStatus, carolStatus] = await Promise.all([
-    fetch(`${origin}/admin/api/status`, { headers: { cookie: bobCookie1 } }).then((r) => r.json()),
-    fetch(`${origin}/admin/api/status`, { headers: { cookie: carolCookie1 } }).then((r) => r.json()),
-  ]);
-  assert.equal(bobStatus.user.username, "bob");
-  assert.equal(carolStatus.user.username, "carol");
-  assert.deepEqual(bobStatus.host.agents.map((a) => a.id), [AGENT_B]);
-  assert.deepEqual(carolStatus.host.agents.map((a) => a.id), [AGENT_C]);
-
-  // Same browser switches from Bob to Carol directly via POST /admin/api/login -> old bobCookie1 must be invalidated.
-  const switchLogin = await fetch(`${origin}/admin/api/login`, {
+  const signIn = (body, cookie) => fetch(`${origin}/admin/api/login`, {
     method: "POST",
-    headers: { cookie: bobCookie1, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
-    body: JSON.stringify({ username: "carol", password: "carol-password-123" }),
+    headers: { ...(cookie ? { cookie } : {}), "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify(body),
   });
+  const consoleStatus = (cookie) => fetch(`${origin}/admin/api/status`, { headers: { cookie } });
+  // Members are refused at the console, also when two sign in at the same moment, and nothing is stored for them.
+  const [bobLogin1, carolLogin1] = await Promise.all([
+    signIn({ username: "bob", password: "bob-password-123" }),
+    signIn({ username: "carol", password: "carol-password-123" }),
+  ]);
+  for (const refused of [bobLogin1, carolLogin1]) {
+    assert.equal(refused.status, 403);
+    assert.equal(refused.headers.get("set-cookie"), null);
+    assert.equal((await refused.json()).error, MEMBER_CONSOLE_CLOSED);
+  }
+  assert.equal(server.auth.store.value.sessions.some((item) => [bob.id, carol.id].includes(item.userId)), false);
+  // A member's device token is no console credential either: the members stay on /api and /local.
+  for (const token of [bobDev.token, carolDev.token])
+    assert.equal((await fetch(`${origin}/admin/api/status`, { headers: { authorization: `Bearer ${token}` } })).status, 401);
+  const bobAgents = JSON.parse((await rawDev("/api/listAgents", bobDev.token, { body: {} })).rawBody);
+  assert.deepEqual(bobAgents.map((a) => a.id), [AGENT_B]);
+
+  // Two administrators signing in at the same moment each get their own session and their own view.
+  const dana = await createUser("dana", "dana-password-123", "admin");
+  signInLimiter.entries.clear(); // the sign-in limiter's minute has passed
+  const [adminLogin1, danaLogin1] = await Promise.all([
+    signIn({ password: "admin-password-123" }),
+    signIn({ username: "dana", password: "dana-password-123" }),
+  ]);
+  assert.equal(adminLogin1.status, 200);
+  assert.equal(danaLogin1.status, 200);
+  const adminCookie1 = cookieFrom(adminLogin1);
+  const danaCookie1 = cookieFrom(danaLogin1);
+  const [adminStatus, danaStatus] = await Promise.all([
+    consoleStatus(adminCookie1).then((r) => r.json()),
+    consoleStatus(danaCookie1).then((r) => r.json()),
+  ]);
+  assert.equal(adminStatus.user.username, "admin");
+  assert.equal(danaStatus.user.username, "dana");
+  assert.deepEqual(adminStatus.host.agents.map((a) => a.id), [AGENT_A]);
+  // A second administrator manages the Host but owns no Bot here: nobody else's Bots are listed.
+  assert.deepEqual(danaStatus.host.agents.map((a) => a.id), []);
+
+  // Same browser switches from the administrator to Dana directly via POST /admin/api/login -> old cookie must be invalidated.
+  const switchLogin = await signIn({ username: "dana", password: "dana-password-123" }, adminCookie1);
   assert.equal(switchLogin.status, 200);
-  const switchedCarolCookie = cookieFrom(switchLogin);
-  assert.equal((await fetch(`${origin}/admin/api/status`, { headers: { cookie: bobCookie1 } })).status, 401);
-  assert.equal((await fetch(`${origin}/admin/api/status`, { headers: { cookie: switchedCarolCookie } }).then((r) => r.json())).user.username, "carol");
+  const switchedDanaCookie = cookieFrom(switchLogin);
+  assert.equal((await consoleStatus(adminCookie1)).status, 401);
+  assert.equal((await consoleStatus(switchedDanaCookie).then((r) => r.json())).user.username, "dana");
+  // A member's refused sign-in from that browser leaves the session it already holds alone.
+  const refusedSwitch = await signIn({ username: "carol", password: "carol-password-123" }, switchedDanaCookie);
+  assert.equal(refusedSwitch.status, 403);
+  assert.equal(refusedSwitch.headers.get("set-cookie"), null);
+  assert.equal((await consoleStatus(switchedDanaCookie)).status, 200);
 
   // Same physical device binds clientDeviceId later via PUT /local/device -> previous user's device token is revoked.
   const slotA = await pairDevice(bob.id, "Shared Laptop");
@@ -1046,13 +1101,7 @@ test("Cross-user 404 consistency, complete user deletion cleanup, and concurrent
   assert.equal((await rawDev("/local/status", slotA.token, { method: "GET" })).status, 401);
   assert.equal((await rawDev("/local/status", slotB.token, { method: "GET" })).status, 200);
 
-  // Admin disables Bob while Bob is online (active SSE + console session + web ticket): everything stops immediately.
-  const bobLogin2 = await fetch(`${origin}/admin/api/login`, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-rokbot-csrf": "1", origin },
-    body: JSON.stringify({ username: "bob", password: "bob-password-123" }),
-  });
-  const bobCookie2 = cookieFrom(bobLogin2);
+  // Admin disables Bob while Bob is online (active SSE + paired device + web ticket): everything stops immediately.
   await server.webClient.install(await (async () => {
     // No zip needed to test ticket store directly; issue ticket directly via webClient.
     return Buffer.alloc(0);
@@ -1072,8 +1121,10 @@ test("Cross-user 404 consistency, complete user deletion cleanup, and concurrent
     body: JSON.stringify({ disabled: true }),
   });
   assert.equal(disableBob.status, 200);
-  assert.equal((await fetch(`${origin}/admin/api/status`, { headers: { cookie: bobCookie2 } })).status, 401);
   assert.equal((await rawDev("/local/status", bobDev.token, { method: "GET" })).status, 401);
+  // A disabled account cannot even learn that the console is closed to members.
+  signInLimiter.entries.clear();
+  assert.equal((await signIn({ username: "bob", password: "bob-password-123" })).status, 401);
   assert.throws(() => server.webClient.redeemTicket(bobTicket), (e) => e.status === 401);
   // Active SSE stream closes promptly without hanging.
   const readEnd = await Promise.race([
@@ -1091,6 +1142,16 @@ test("Cross-user 404 consistency, complete user deletion cleanup, and concurrent
   assert.equal(readEnd, "closed", "Disabled user's SSE stream must close immediately");
   // Other user (Carol) remains unaffected.
   assert.equal((await rawDev("/local/status", carolDev.token, { method: "GET" })).status, 200);
+  // Disabling an administrator ends that account's console sessions at once; the others keep theirs.
+  const disableDana = await fetch(`${origin}/admin/api/users/${dana.id}`, {
+    method: "PATCH",
+    headers: { cookie: adminCookie, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ disabled: true }),
+  });
+  assert.equal(disableDana.status, 200);
+  assert.equal((await consoleStatus(switchedDanaCookie)).status, 401);
+  assert.equal((await consoleStatus(danaCookie1)).status, 401);
+  assert.equal((await consoleStatus(adminCookie)).status, 200);
 
   // 3. Complete user deletion cleanup for Carol (owns AGENT_C, canvas, webhook, automationWebhook, notification, habits, botRoutes, usage, routing, search index).
   await server.webhooks.save({ name: "Carol Hook", agentId: AGENT_C, prompt: "run" });

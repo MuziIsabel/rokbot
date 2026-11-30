@@ -30,6 +30,9 @@ export const INHERITED_READONLY_PANELS = new Set([
   'web-client',
   'sharing',
   'migrate',
+  // Diagnostics and the redacted config backup arrived with #77: Host-wide, so members never see them.
+  'diagnostics',
+  'backup',
 ]);
 
 // Mixed panels that combine user-owned sections with Host-wide inherited sections.

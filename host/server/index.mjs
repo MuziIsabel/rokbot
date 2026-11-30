@@ -10,7 +10,7 @@ import { readdirSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Auth, handleConnectPair, isAdminPairedDevice } from "./auth.mjs";
+import { Auth, handleConnectPair, isAdminPairedDevice, memberConsoleClosed } from "./auth.mjs";
 import { DeviceModelSettings, Models } from "./models.mjs";
 import { createAutoApproveStore } from "../runtime/auto-approve-rules.mjs";
 import { isConfiguredModelRouting, publicModelRouting } from "../runtime/model-routing.mjs";
@@ -109,6 +109,8 @@ import { SuggestionsService, SuggestionsSettings } from "./suggestions.mjs";
 const publicDir = fileURLToPath(new URL("./public/", import.meta.url));
 const assetTypes = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" };
 const pages = new Map([["/", "index.html"], ["/admin", "index.html"], ["/admin/", "index.html"], ["/connectors/result", "connector-result.html"]]);
+// The pages that are the console itself (the connector result page is shown to every device's browser).
+const consolePages = new Set(["/", "/admin", "/admin/"]);
 // Admin assets are served from a fixed listing taken at startup.
 const publicAssets = new Set(readdirSync(publicDir).filter((name) => [".js", ".css", ".svg"].includes(extname(name))));
 const adminCookie = "rokbot_admin";
@@ -540,18 +542,19 @@ export async function createSelfHostServer(options = {}) {
     }
     throw new HttpError(403, "当前设备无权配置模型，请使用管理员密码配对或提供管理密码");
   }
-  function consoleActor(request) {
-    const info = auth.sessionInfo(cookie(request, adminCookie));
-    check(info, 401, "请登录管理页面");
-    return info;
+  // The Host console belongs to administrators. Members use the apps, their paired devices and the
+  // web client; signing in here mints them no session (Auth.login), so a member session can only be
+  // one a store kept from before that rule. It is dropped together with its cookie.
+  async function consoleSession(request, response, origin) {
+    const token = cookie(request, adminCookie);
+    const info = auth.sessionInfo(token);
+    if (!info || info.role === "admin") return info;
+    await auth.logout(token);
+    session(response, "", origin);
+    throw memberConsoleClosed();
   }
   function requireAdmin(actor) {
     check(actor?.role === "admin", 403, "仅管理员可执行此操作，普通用户跟随上级配置");
-  }
-  function admin(request) {
-    const actor = consoleActor(request);
-    requireAdmin(actor);
-    return actor;
   }
   function withInheritedMeta(response, value, isAdmin) {
     if (isAdmin) return value;
@@ -752,7 +755,7 @@ export async function createSelfHostServer(options = {}) {
     const method = request.method;
     if (method !== "GET") adminMutation(request, origin);
     if (method === "GET" && path === "/admin/api/session") {
-      const info = auth.sessionInfo(cookie(request, adminCookie));
+      const info = await consoleSession(request, response, origin);
       return sendJson(response, 200, {
         initialized: auth.initialized,
         authenticated: Boolean(info),
@@ -778,13 +781,15 @@ export async function createSelfHostServer(options = {}) {
         token = await auth.setup(body.setupKey, body.password);
         await tenants.ensureUserWorkspace(PRIMARY_USER_ID, tenants.defaultTenantId);
       } else {
-        token = await auth.login(body.password, { username: body.username });
+        // A member's correct password is answered with the reason and no session (Auth.login).
+        token = await auth.login(body.password, { username: body.username, adminOnly: true });
         if (previousToken) await auth.logout(previousToken);
       }
       session(response, token, origin);
       return sendJson(response, 200, { ok: true });
     }
-    const actor = consoleActor(request);
+    const actor = await consoleSession(request, response, origin);
+    check(actor, 401, "请登录管理页面");
     const isAdmin = actor.role === "admin";
     const userId = actor.userId;
 
@@ -2181,6 +2186,7 @@ export async function createSelfHostServer(options = {}) {
     if (["GET", "HEAD"].includes(request.method) && path === "/rokbot-icon.png") {
       return sendPage(response, "rokbot-icon.png", request.method, "image/png");
     }
+    if (consolePages.has(path)) await consoleSession(request, response, origin);
     const asset = pages.get(path) ?? (publicAssets.has(path.slice(1)) ? path.slice(1) : null);
     if (asset && ["GET", "HEAD"].includes(request.method)) return sendPage(response, asset, request.method);
     throw new HttpError(404, "页面不存在");

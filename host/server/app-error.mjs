@@ -22,6 +22,7 @@ const messages = {
     'profile-type': '头像需要 PNG、JPEG 或 WebP 的图片数据，或留空清除头像。',
     'profile-too-large': '头像最大为 2 MiB。',
     'profile-invalid': '资料格式不正确。',
+    'member-console-closed': '普通用户不能登录 Host 后台，请使用客户端登录。',
   },
   en: {
     'method-not-supported': 'This operation is not supported.',
@@ -44,6 +45,7 @@ const messages = {
     'profile-type': 'The avatar must be PNG, JPEG or WebP image data, or empty to clear it.',
     'profile-too-large': 'Avatars are limited to 2 MiB.',
     'profile-invalid': 'The profile is malformed.',
+    'member-console-closed': 'Member accounts cannot sign in to the Host console; use the client app instead.',
   },
 };
 

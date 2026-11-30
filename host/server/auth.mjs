@@ -6,6 +6,7 @@ import {
   check,
   equal,
   hash,
+  HttpError,
   jsonBody,
   passwordHash,
   secret,
@@ -63,6 +64,10 @@ const publicDevice = (
   revokedAt,
   lastSeenAt,
 });
+
+/** What a member is told at the Host console; the apps show their own copy of it (app-error.mjs). */
+export const memberConsoleClosed = () =>
+  new HttpError(403, "普通用户不能登录 Host 后台，请使用客户端登录", { appCode: "member-console-closed" });
 
 export function isAdminPairedDevice(device) {
   if (device?.role === "member") return false;
@@ -434,7 +439,11 @@ export class Auth {
     return token;
   }
 
-  async login(password, { username } = {}) {
+  /**
+   * A session for the Host console. `adminOnly` is how the console signs in: a member who proves
+   * the password is told the console is not theirs, and no session is stored for them.
+   */
+  async login(password, { username, adminOnly = false } = {}) {
     check(this.initialized, 409, "请先设置管理员");
     const target = this._findUser(username);
     const savedHash =
@@ -450,6 +459,7 @@ export class Auth {
     );
     const userId = target?.id ?? PRIMARY_USER_ID;
     const role = target?.role ?? "admin";
+    if (adminOnly && role !== "admin") throw memberConsoleClosed();
     const token = secret();
     await this.store.mutate((state) => {
       state.sessions = state.sessions

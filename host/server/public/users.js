@@ -9,7 +9,7 @@ export function createUsersPage({ api, toast, busy, refresh }) {
         <h2 class="section-title">用户与权限</h2>
         <div class="section-actions"><button id="user-add-btn" class="btn btn-primary btn-sm" type="button">添加用户</button></div>
       </div>
-      <p class="hint">管理员可管理所有后台配置与用户；普通用户拥有独立的 Bot 与记忆空间，并只读跟随上级后台配置。</p>
+      <p class="hint">管理员可管理所有后台配置与用户；普通用户拥有独立的 Bot 与记忆空间，跟随上级后台配置且不能登录本后台，请在这里为其生成配对码，或让其用账号密码登录网页版。</p>
       <div id="user-list" class="card"></div>
     </section>
     <section id="user-pairing-panel" class="section" hidden>
