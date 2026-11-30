@@ -158,3 +158,71 @@ test(
     assert.equal(lifecycle.length, Object.keys(ACTIVITY_VM_IDS).length, 'audited table must match the dex exactly');
   }
 );
+
+// ---- 1.27.0 (3283): the same FullscreenPlayerActivity bodies run under NEW VM ids and renamed R8 members.
+// Before the fix these three ids sat in the generic "super.onCreate only" fallback, so onPostCreate
+// crashed on lateinit mContentView (Vj.H) the moment the user tapped fullscreen.
+const FULLSCREEN_127_IDS = {
+  'PskTzHalyTgab4dc': { where: 'expo.modules.video.FullscreenPlayerActivity.onCreate', port: /portedFullscreenOnCreate127\(vmId, args\)/ },
+  'r2XMZAdq0c4jH6il': { where: 'expo.modules.video.FullscreenPlayerActivity.onDestroy', port: /fullscreenPlayerOnDestroy127/ },
+  'RT7lhdGIBjgOhHmo': { where: 'expo.modules.video.FullscreenPlayerActivity.onPause', port: /fullscreenPlayerOnPause127/ },
+};
+
+test('1.27.0 FullscreenPlayerActivity VM ids are routed to the fullscreen port, not the generic super-only fallback', () => {
+  const src = bridgeSource();
+  for (const [id, { where, port }] of Object.entries(FULLSCREEN_127_IDS)) {
+    // The id must be its own case (not part of a fall-through label group that reaches handleGenericActivityOnCreate).
+    const at = src.indexOf(`case "${id}":`);
+    assert.ok(at >= 0, `PairipVmBridge must handle ${id} (${where})`);
+    const after = src.slice(at + `case "${id}":`.length).trimStart();
+    assert.ok(!after.startsWith('case '), `${id} must not fall through a shared label group`);
+    const body = caseBody(src, id);
+    assert.match(body, port, `${where} (${id}) must run the 1.27.0 port, got: ${body.trim().split('\n')[0]}`);
+    // Only a wrong-class guard may fall back to super-only; the fullscreen class itself always takes the port.
+    if (id === 'PskTzHalyTgab4dc') {
+      assert.doesNotMatch(body.replace(/handleGenericActivityOnCreate\(args\); *\n? *return null;\s*}\s*try/, ''), /^\s*handleGenericActivityOnCreate\(args\);\s*return null;\s*$/, `${id} must not be super-only`);
+    } else {
+      assert.match(body, /activityArg\(args, PairipActivityPorts\.FULLSCREEN_PLAYER\)[\s\S]*?if \(act != null\) \{\s*PairipActivityPorts\.\w+127\(act\)/, `${id} must validate the class, then run the port`);
+    }
+  }
+  // The legacy 1.26.0 ids keep their original port.
+  assert.match(caseBody(src, '0S9N6t3pFyc7VPPl'), /portedOnCreate\(vmId, args, PairipActivityPorts\.FULLSCREEN_PLAYER\)/);
+  assert.match(caseBody(src, 'I5hfm577V3jsppLY'), /fullscreenPlayerOnDestroy/);
+  assert.match(caseBody(src, 'v9LqZUpcQtcB3Nwo'), /fullscreenPlayerOnPause/);
+});
+
+test('1.27.0 fullscreen port resolves members by name/type and degrades to finish() instead of crashing', () => {
+  const ports = fs.readFileSync(path.join(COMPANION, 'PairipActivityPorts.java'), 'utf8');
+  const start = ports.indexOf('expo-video fullscreen, 1.27.0');
+  const end = ports.indexOf('expo-web-browser proxy');
+  assert.ok(start > 0 && end > start, '1.27.0 fullscreen section missing');
+  // Strip comments: they legitimately mention the old 1.26.0 names.
+  const port = ports.slice(start, end).replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  // No pinned R8 class names or fixed trampoline suffixes in the 1.27.0 section.
+  for (const pinned of ['"Bj.h"', '"Fj.c"', '"Fj.i"', 'VIDEO_MANAGER', 'ORIENTATION_HELPER', 'PIP_UTILS', '$001', '$007', '$019']) {
+    assert.ok(!port.includes(pinned), `1.27.0 port must not hard-code ${pinned}`);
+  }
+  // Trampolines are looked up by "<name>$" prefix + static + parameter types.
+  assert.match(port, /findTrampoline\(Class<\?> owner, String name, Object\.\.\. args\)/);
+  assert.match(port, /startsWith\(prefix\)/);
+  // A missing member degrades: critical step failure finishes the Activity (after super.onCreate).
+  assert.match(port, /callTrampoline\(fpa, "onCreate", act, saved\)[\s\S]{0,400}finishQuietly\(act, "1\.27\.0 fullscreen port failed", t\)/);
+  // Optional steps (orientation helper, PiP, captioning) are skipped, never fatal.
+  for (const optional of ['orientation helper unavailable', 'PiP params skipped', 'captioning cleanup skipped']) {
+    assert.ok(port.includes(optional), `optional step must degrade: ${optional}`);
+  }
+  // onPause always reaches super.onPause and onDestroy runs super.onDestroy first; neither throws.
+  assert.match(port, /fullscreenPlayerOnPause127[\s\S]*finally \{[\s\S]*callTrampoline\(fpa, "onPause", act\)/);
+  assert.match(port, /fullscreenPlayerOnDestroy127[\s\S]*callTrampoline\(fpa, "onDestroy", act\)/);
+  // Class is validated before anything is touched.
+  const bridge = bridgeSource();
+  assert.match(bridge, /portedFullscreenOnCreate127[\s\S]{0,400}activityArg\(args, PairipActivityPorts\.FULLSCREEN_PLAYER\)/);
+  assert.match(bridge, /FullscreenPlayerActivity 1\.27\.0 onCreate port failed; finishing[\s\S]{0,300}act\.finish\(\)/);
+});
+
+test('rebuilt classes2.dex ships the 1.27.0 fullscreen port', () => {
+  const dex = fs.readFileSync(path.join(PROJECT_ROOT, 'android/bin/classes2.dex'));
+  for (const s of ['fullscreenPlayerOnCreate127', 'fullscreenPlayerOnPause127', 'fullscreenPlayerOnDestroy127', 'findTrampoline']) {
+    assert.ok(dex.includes(Buffer.from(s)), `android/bin/classes2.dex must be rebuilt with ${s}`);
+  }
+});

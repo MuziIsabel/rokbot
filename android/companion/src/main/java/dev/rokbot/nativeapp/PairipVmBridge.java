@@ -197,8 +197,29 @@ public final class PairipVmBridge {
                                 (Activity) args[0], PairipActivityPorts.bundleArg(args), "onCreate$001");
                     }
                     return null;
-                // 1.27.0 (3283) Activity.onCreate fallback + legacy 1.16.0 ids.
+                // 1.27.0 (3283) expo-video FullscreenPlayerActivity lifecycle bodies. These used to fall into
+                // the super-only fallback below, which crashed onPostCreate on lateinit mContentView.
                 case "PskTzHalyTgab4dc":
+                    return portedFullscreenOnCreate127(vmId, args);
+                case "r2XMZAdq0c4jH6il": {
+                    Activity act = PairipActivityPorts.activityArg(args, PairipActivityPorts.FULLSCREEN_PLAYER);
+                    if (act != null) {
+                        PairipActivityPorts.fullscreenPlayerOnDestroy127(act);
+                    } else {
+                        callZeroArgSynthetic(args, "onDestroy$", Activity.class);
+                    }
+                    return null;
+                }
+                case "RT7lhdGIBjgOhHmo": {
+                    Activity act = PairipActivityPorts.activityArg(args, PairipActivityPorts.FULLSCREEN_PLAYER);
+                    if (act != null) {
+                        PairipActivityPorts.fullscreenPlayerOnPause127(act);
+                    } else {
+                        callZeroArgSynthetic(args, "onPause$", Activity.class);
+                    }
+                    return null;
+                }
+                // 1.27.0 (3283) Activity.onCreate fallback + legacy 1.16.0 ids.
                 case "z3CUNGnFh7ZjaZx1":
                 case "1pqcaG91HvqkgKaE":
                 case "Ewib4OieCWobG2Ki":
@@ -214,12 +235,8 @@ public final class PairipVmBridge {
                 case "yPnWNF0r6C07GQhs":
                     handleGenericActivityOnCreate(args);
                     return null;
-                case "r2XMZAdq0c4jH6il":
                 case "AuZRHwPkyUwEx8KP":
                     callZeroArgSynthetic(args, "onDestroy$", Activity.class);
-                    return null;
-                case "RT7lhdGIBjgOhHmo":
-                    callZeroArgSynthetic(args, "onPause$", Activity.class);
                     return null;
                 case "I5hfm577V3jsppLY": { // FullscreenPlayerActivity.onDestroy
                     Activity act = PairipActivityPorts.activityArg(args, PairipActivityPorts.FULLSCREEN_PLAYER);
@@ -527,6 +544,30 @@ public final class PairipVmBridge {
             }
         } catch (Throwable t) {
             Log.e(TAG, expectedClass + ".onCreate port failed; finishing", t);
+            try {
+                if (!act.isFinishing()) act.finish();
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    /**
+     * 1.27.0 FullscreenPlayerActivity.onCreate. The port resolves every member by name/type (no pinned R8
+     * names). If anything fails it finishes the Activity after super.onCreate, so the worst case is "tapping
+     * fullscreen does nothing" instead of a crash in onPostCreate.
+     */
+    private static Object portedFullscreenOnCreate127(String vmId, Object[] args) {
+        Activity act = PairipActivityPorts.activityArg(args, PairipActivityPorts.FULLSCREEN_PLAYER);
+        if (act == null) {
+            Log.w(TAG, "VM id " + vmId + " not on " + PairipActivityPorts.FULLSCREEN_PLAYER + "; super-only fallback");
+            handleGenericActivityOnCreate(args);
+            return null;
+        }
+        try {
+            PairipActivityPorts.fullscreenPlayerOnCreate127(act, PairipActivityPorts.bundleArg(args));
+        } catch (Throwable t) {
+            Log.e(TAG, "FullscreenPlayerActivity 1.27.0 onCreate port failed; finishing", t);
+            handleGenericActivityOnCreate(args); // make sure super.onCreate ran
             try {
                 if (!act.isFinishing()) act.finish();
             } catch (Throwable ignored) {}

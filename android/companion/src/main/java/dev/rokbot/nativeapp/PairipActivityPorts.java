@@ -289,6 +289,349 @@ final class PairipActivityPorts {
         if (helper != null) callStatic(fpa, "m$007", helper);
     }
 
+    // ------------------------------------------- expo-video fullscreen, 1.27.0 (3283)
+    //
+    // The 1.27.0 dex renamed every R8 member (VideoManager Bj.h -> Fj.h, orientation helper Fj.c -> Jj.c,
+    // PiP utils Fj.i -> Jj.i) and gave the Pairip trampolines random suffixes (onCreate$O3dXR1Pm instead of
+    // onCreate$001). So this port never hard-codes an R8 class name or a trampoline suffix: trampolines are
+    // found by "<member name>$" prefix + static + parameter types, fields by declared type, and the
+    // VideoManager / helper classes from the trampoline and field signatures. Anything that cannot be
+    // resolved degrades: a critical step failing finishes the Activity (no onPostCreate, no crash), an
+    // optional step (orientation auto-exit, PiP params, captioning listener) is skipped.
+
+    private static final String VIDEO_PLAYER_CLS = "expo.modules.video.player.VideoPlayer";
+    private static final String VIDEO_VIEW_CLS = "expo.modules.video.VideoView";
+    private static final String FULLSCREEN_OPTIONS_CLS = "expo.modules.video.records.FullscreenOptions";
+    private static final String PLAYER_VIEW_CLS = "androidx.media3.ui.PlayerView";
+    private static final String CAPTIONING_LISTENER_CLS = "android.view.accessibility.CaptioningManager$CaptioningChangeListener";
+
+    private static boolean accepts(Class<?> param, Object arg) {
+        if (arg == null) return !param.isPrimitive();
+        if (param.isPrimitive()) {
+            if (param == boolean.class) return arg instanceof Boolean;
+            if (param == int.class) return arg instanceof Integer;
+            if (param == long.class) return arg instanceof Long;
+            if (param == float.class) return arg instanceof Float;
+            if (param == double.class) return arg instanceof Double;
+            return false;
+        }
+        return param.isInstance(arg);
+    }
+
+    /** Finds the public-static Pairip trampoline {@code name$<random>} whose parameters accept {@code args}. */
+    static Method findTrampoline(Class<?> owner, String name, Object... args) {
+        String prefix = name + "$";
+        for (Method m : owner.getDeclaredMethods()) {
+            if (!java.lang.reflect.Modifier.isStatic(m.getModifiers()) || !m.getName().startsWith(prefix)) continue;
+            Class<?>[] pts = m.getParameterTypes();
+            if (pts.length != args.length) continue;
+            boolean ok = true;
+            for (int i = 0; i < pts.length; i++) {
+                if (!accepts(pts[i], args[i])) { ok = false; break; }
+            }
+            if (ok) {
+                m.setAccessible(true);
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static Object callTrampoline(Class<?> owner, String name, Object... args) throws Exception {
+        Method m = findTrampoline(owner, name, args);
+        if (m == null) throw new IllegalStateException("missing trampoline " + name + "$* on " + owner.getName());
+        return m.invoke(null, args);
+    }
+
+    /** Finds an instance field by its exact declared type name. */
+    private static Field fieldOfType(Class<?> owner, String typeName) throws NoSuchFieldException {
+        for (Field f : owner.getDeclaredFields()) {
+            if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType().getName().equals(typeName)) {
+                f.setAccessible(true);
+                return f;
+            }
+        }
+        throw new NoSuchFieldException(owner.getName() + " field of type " + typeName);
+    }
+
+    /** The n-th instance boolean field in name order (didFinish, wasAutoPaused, isStopped). */
+    private static Field booleanField(Class<?> owner, int index) throws NoSuchFieldException {
+        java.util.ArrayList<Field> fields = new java.util.ArrayList<>();
+        for (Field f : owner.getDeclaredFields()) {
+            if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType() == boolean.class) fields.add(f);
+        }
+        java.util.Collections.sort(fields, (x, y) -> x.getName().compareTo(y.getName()));
+        if (index >= fields.size()) throw new NoSuchFieldException(owner.getName() + " boolean #" + index);
+        Field f = fields.get(index);
+        f.setAccessible(true);
+        return f;
+    }
+
+    /** Orientation helper field: the only FullscreenPlayerActivity field whose type has a (Context, options, fn, fn) constructor. */
+    private static Field helperField(Class<?> fpa) {
+        for (Field f : fpa.getDeclaredFields()) {
+            Class<?> t = f.getType();
+            if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) || t.isPrimitive() || t.getName().startsWith("android.")
+                    || t.getName().startsWith("java.") || t.getName().startsWith("expo.")) continue;
+            for (java.lang.reflect.Constructor<?> c : t.getDeclaredConstructors()) {
+                Class<?>[] p = c.getParameterTypes();
+                if (p.length == 4 && p[0] == Context.class && p[1].getName().equals(FULLSCREEN_OPTIONS_CLS)
+                        && p[2] == Function0.class && p[3] == Function0.class) {
+                    f.setAccessible(true);
+                    return f;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** VideoManager singleton: the first parameter type of the registerFullscreenPlayerActivity trampoline. */
+    private static Object videoManager(Class<?> fpa) throws Exception {
+        for (Method m : fpa.getDeclaredMethods()) {
+            if (!java.lang.reflect.Modifier.isStatic(m.getModifiers()) || !m.getName().startsWith("o$")) continue;
+            Class<?>[] p = m.getParameterTypes();
+            if (p.length == 3 && p[1] == String.class && p[2] == fpa) {
+                for (Field f : p[0].getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType() == p[0]) {
+                        f.setAccessible(true);
+                        Object vm = f.get(null);
+                        if (vm != null) return vm;
+                    }
+                }
+            }
+        }
+        throw new IllegalStateException("VideoManager singleton not found");
+    }
+
+    private static int resId127(Context ctx, String name, String type) {
+        int id = 0;
+        try {
+            id = ctx.getResources().getIdentifier(name, type, ctx.getPackageName());
+            if (id == 0) id = ctx.getResources().getIdentifier(name, type, "ai.x.grok.bot");
+        } catch (Throwable ignored) {}
+        if (id == 0) throw new IllegalStateException("resource " + type + "/" + name + " not found");
+        return id;
+    }
+
+    /** Never throws once super.onCreate ran: any failure finishes the Activity (skips onStart/onPostCreate). */
+    static void fullscreenPlayerOnCreate127(Activity act, Bundle saved) throws Exception {
+        Class<?> fpa = ownerClass(act, FULLSCREEN_PLAYER);
+        callTrampoline(fpa, "onCreate", act, saved); // super.onCreate; if this fails the bridge falls back
+        try {
+            fullscreenPlayerSetup127(act, fpa);
+        } catch (Throwable t) {
+            finishQuietly(act, "1.27.0 fullscreen port failed", t);
+        }
+    }
+
+    private static void fullscreenPlayerSetup127(Activity act, Class<?> fpa) throws Exception {
+        Object videoManager = videoManager(fpa);
+        Intent intent = act.getIntent();
+        String videoViewId = intent != null ? intent.getStringExtra("player_uuid") : null;
+        if (videoViewId == null) throw new IllegalStateException("FullScreenVideoViewNotFoundException");
+        Serializable options = intent.getSerializableExtra("fullscreen_options");
+        if (options == null) throw new IllegalStateException("FullScreenOptionsNotFoundException");
+        Object videoView = callTrampoline(fpa, "f", videoManager, videoViewId);
+        if (videoView == null) throw new IllegalStateException("FullScreenVideoViewNotFoundException");
+        fieldOfType(fpa, "java.lang.String").set(act, videoViewId);
+        fieldOfType(fpa, FULLSCREEN_OPTIONS_CLS).set(act, options);
+        fieldOfType(fpa, VIDEO_VIEW_CLS).set(act, videoView);
+
+        try { // optional: auto-exit on rotate; fullscreen works without it
+            Field hf = helperField(fpa);
+            if (hf != null) {
+                Function0<Object> onShouldAutoExit = () -> {
+                    act.finish();
+                    return null;
+                };
+                Function0<Object> onShouldReleaseOrientation = () -> {
+                    act.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                    return null;
+                };
+                Object helper = null;
+                for (java.lang.reflect.Constructor<?> ctor : hf.getType().getDeclaredConstructors()) {
+                    if (ctor.getParameterTypes().length == 4) {
+                        ctor.setAccessible(true);
+                        helper = ctor.newInstance(act, options, onShouldAutoExit, onShouldReleaseOrientation);
+                        break;
+                    }
+                }
+                if (helper != null) {
+                    hf.set(act, helper);
+                    callTrampoline(fpa, "l", helper); // startOrientationEventListener
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "FullscreenPlayerActivity orientation helper unavailable", t);
+        }
+
+        act.setContentView(resId127(act, "fullscreen_player_activity", "layout"));
+        View content = act.findViewById(resId127(act, "enclosing_layout", "id"));
+        View playerView = act.findViewById(resId127(act, "player_view", "id"));
+        if (content == null || playerView == null) throw new IllegalStateException("fullscreen layout views missing");
+        fieldOfType(fpa, "android.view.View").set(act, content);
+        fieldOfType(fpa, PLAYER_VIEW_CLS).set(act, playerView);
+
+        Object orientation = callTrampoline(fpa, "getOrientation", options);
+        act.setRequestedOrientation((Integer) callTrampoline(fpa, "toActivityOrientation", orientation));
+
+        Object videoPlayer = callTrampoline(fpa, "getVideoPlayer", videoView);
+        fieldOfType(fpa, VIDEO_PLAYER_CLS).set(act, videoPlayer);
+        Object exo = videoPlayer != null ? callTrampoline(fpa, "p3", videoPlayer) : null;
+        if (exo != null) {
+            Object oldPlayerView = callTrampoline(fpa, "getPlayerView", videoView);
+            Method switchTarget = null; // PlayerView.switchTargetView(Player, PlayerView, PlayerView)
+            for (Method m : playerView.getClass().getDeclaredMethods()) {
+                Class<?>[] p = m.getParameterTypes();
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers()) && m.getReturnType() == void.class && p.length == 3
+                        && p[1].getName().equals(PLAYER_VIEW_CLS) && p[2].getName().equals(PLAYER_VIEW_CLS) && p[0].isInstance(exo)) {
+                    switchTarget = m;
+                    break;
+                }
+            }
+            if (switchTarget == null) throw new IllegalStateException("PlayerView.switchTargetView not found");
+            switchTarget.invoke(null, exo, oldPlayerView, playerView);
+            callTrampoline(fpa, "B3", videoPlayer); // hasBeenDisconnectedFromVideoView()
+        }
+
+        callTrampoline(fpa, "o", videoManager, videoViewId, act); // registerFullscreenPlayerActivity
+        callTrampoline(fpa, "p", videoManager, act);              // registerListener
+
+        try { // optional: Picture-in-Picture params
+            Object player = callTrampoline(fpa, "getPlayer", playerView);
+            Class<?> pip = player != null ? findPipUtils127(fpa) : null;
+            if (pip != null) {
+                Object videoSize = callTrampoline(fpa, "C0", player);
+                int w = playerView.getWidth();
+                int h = playerView.getHeight();
+                Object contentFit = callTrampoline(fpa, "getContentFit", videoView);
+                Object aspect = null;
+                boolean autoPip = (Boolean) callTrampoline(fpa, "getAutoEnterPiP", videoView);
+                for (Method m : pip.getDeclaredMethods()) {
+                    Class<?>[] p = m.getParameterTypes();
+                    if (java.lang.reflect.Modifier.isStatic(m.getModifiers()) && p.length == 4 && p[0].isInstance(videoSize)
+                            && p[1] == int.class && p[2] == int.class && p[3].isInstance(contentFit)
+                            && android.util.Rational.class.isAssignableFrom(m.getReturnType())) {
+                        m.setAccessible(true);
+                        aspect = m.invoke(null, videoSize, w, h, contentFit);
+                        break;
+                    }
+                }
+                for (Method m : pip.getDeclaredMethods()) {
+                    Class<?>[] p = m.getParameterTypes();
+                    if (aspect != null && java.lang.reflect.Modifier.isStatic(m.getModifiers()) && p.length == 3
+                            && p[0] == Activity.class && p[1] == boolean.class && p[2] == android.util.Rational.class
+                            && m.getReturnType() == void.class) {
+                        m.setAccessible(true);
+                        m.invoke(null, act, autoPip, aspect);
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "FullscreenPlayerActivity PiP params skipped", t);
+        }
+    }
+
+    /** PictureInPictureUtils sits next to the orientation helper (same package, R8 single-letter name). */
+    private static Class<?> findPipUtils127(Class<?> fpa) {
+        Field hf = helperField(fpa);
+        if (hf == null) return null;
+        String name = hf.getType().getName();
+        String pkg = name.substring(0, name.lastIndexOf('.') + 1);
+        for (char ch = 'A'; ch <= 'z'; ch++) {
+            if (!Character.isLetter(ch)) continue;
+            try {
+                Class<?> c = Class.forName(pkg + ch, false, fpa.getClassLoader());
+                for (Method m : c.getDeclaredMethods()) {
+                    Class<?>[] p = m.getParameterTypes();
+                    if (java.lang.reflect.Modifier.isStatic(m.getModifiers()) && p.length == 3 && p[0] == Activity.class
+                            && p[1] == boolean.class && p[2] == android.util.Rational.class) {
+                        return c;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    /** onPause for 1.27.0 — upstream :152-162. Always reaches super.onPause (finally) and never throws. */
+    static void fullscreenPlayerOnPause127(Activity act) {
+        Class<?> fpa = null;
+        try {
+            fpa = ownerClass(act, FULLSCREEN_PLAYER);
+            Object videoPlayer = fieldOfType(fpa, VIDEO_PLAYER_CLS).get(act);
+            boolean didFinish = (Boolean) booleanField(fpa, 0).get(act);
+            if (videoPlayer != null && !(Boolean) callTrampoline(fpa, "y3", videoPlayer) && !didFinish) {
+                Object exo = callTrampoline(fpa, "p3", videoPlayer);
+                boolean playing = exo != null && (Boolean) callTrampoline(fpa, "l", exo);
+                booleanField(fpa, 1).set(act, playing);
+                if (playing) {
+                    Object playerView = fieldOfType(fpa, PLAYER_VIEW_CLS).get(act);
+                    if (playerView != null) callTrampoline(fpa, "setUseController", playerView, false);
+                    callTrampoline(fpa, "pause", callTrampoline(fpa, "p3", videoPlayer));
+                }
+            }
+            Field hf = helperField(fpa);
+            Object helper = hf != null ? hf.get(act) : null;
+            if (helper != null) callTrampoline(fpa, "m", helper);
+        } catch (Throwable t) {
+            Log.w(TAG, "FullscreenPlayerActivity 1.27.0 onPause port degraded", t);
+        } finally {
+            if (fpa != null) {
+                try {
+                    callTrampoline(fpa, "onPause", act);
+                } catch (Throwable t) {
+                    Log.e(TAG, "FullscreenPlayerActivity super.onPause failed", t);
+                }
+            }
+        }
+    }
+
+    /** onDestroy for 1.27.0 — upstream :175-192. super first, then each cleanup step independently; never throws. */
+    static void fullscreenPlayerOnDestroy127(Activity act) {
+        Class<?> fpa;
+        try {
+            fpa = ownerClass(act, FULLSCREEN_PLAYER);
+            callTrampoline(fpa, "onDestroy", act);
+        } catch (Throwable t) {
+            Log.e(TAG, "FullscreenPlayerActivity super.onDestroy failed", t);
+            return;
+        }
+        try {
+            Field lf = fieldOfType(fpa, CAPTIONING_LISTENER_CLS);
+            Object listener = lf.get(act);
+            if (listener != null) {
+                Object cm = callTrampoline(fpa, "getSystemService", act, Context.CAPTIONING_SERVICE);
+                if (cm != null) callTrampoline(fpa, "removeCaptioningChangeListener", cm, listener);
+                lf.set(act, null);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "FullscreenPlayerActivity captioning cleanup skipped", t);
+        }
+        try {
+            Object videoView = fieldOfType(fpa, VIDEO_VIEW_CLS).get(act);
+            if (videoView != null) callTrampoline(fpa, "exitFullscreen", videoView);
+        } catch (Throwable t) {
+            Log.w(TAG, "FullscreenPlayerActivity exitFullscreen skipped", t);
+        }
+        try {
+            Object videoManager = videoManager(fpa);
+            callTrampoline(fpa, "y", videoManager, act); // unregisterListener
+            Object id = fieldOfType(fpa, "java.lang.String").get(act);
+            if (id != null) callTrampoline(fpa, "x", videoManager, id); // unregisterFullscreenPlayerActivity
+        } catch (Throwable t) {
+            Log.w(TAG, "FullscreenPlayerActivity VideoManager unregister skipped", t);
+        }
+        try {
+            Field hf = helperField(fpa);
+            Object helper = hf != null ? hf.get(act) : null;
+            if (helper != null) callTrampoline(fpa, "m", helper);
+        } catch (Throwable t) {
+            Log.w(TAG, "FullscreenPlayerActivity orientation helper stop skipped", t);
+        }
+    }
+
     // ------------------------------------------------ expo-web-browser proxy
 
     /** BrowserProxyActivity.onCreate — upstream expo-web-browser BrowserProxyActivity.kt:25-53. */
