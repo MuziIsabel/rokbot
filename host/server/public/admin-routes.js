@@ -42,6 +42,8 @@ export const modules = {
   sharing: ['sharing.js', 'createSharingEditor'],
   usage: ['usage.js', 'createUsagePage'],
   system: ['system.js', 'createSystemPage'],
+  diagnostics: ['diagnostics.js', 'createDiagnosticsPage', { lazy: true }],
+  backup: ['backup.js', 'createBackupPage', { lazy: true }],
   migrate: ['migrate.js', 'createMigratePage', { lazy: true }],
 };
 
@@ -106,6 +108,8 @@ export const pages = [
     description: 'Host 运行信息、界面外观，以及模型路由、通知和 Webhook 的记录。',
     tabs: [
       { id: 'settings', label: '设置', blocks: [{ view: 'system' }, { view: 'general', only: ['section:has([data-theme-picker])'] }] },
+      { id: 'diagnostics', label: '运行诊断', blocks: [{ view: 'diagnostics' }] },
+      { id: 'backup', label: '备份与恢复', blocks: [{ view: 'backup' }] },
       { id: 'logs', label: '日志', blocks: [
         { view: 'model', only: ['section:has(#routing-log)'] },
         { view: 'devices', only: ['section:has(#notification-list)'] },

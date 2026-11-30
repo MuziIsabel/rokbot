@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { Applications } from './applications.mjs';
 import { applicationsAdmin } from './applications-api.mjs';
+import { backupAdmin, createConfigBackup } from './config-backup.mjs';
+import { collectHostDiagnostics, diagnosticsAdmin } from './diagnostics.mjs';
 import { taskControlMethods } from './federation-tasks.mjs';
 import http from "node:http";
 import { readdirSync } from "node:fs";
@@ -387,6 +389,18 @@ export async function createSelfHostServer(options = {}) {
     ...options.suggestionsOptions,
   }).load();
   suggestionsForReplies = suggestions;
+  const configBackup = createConfigBackup({
+    profile,
+    harness,
+    notificationSettings,
+    autoCompactionSettings,
+    suggestionsSettings,
+    prompts,
+    skills,
+    plugins,
+    connectors,
+    webhooks,
+  });
   // ?timeZone= (default: the Host's) and an optional ?period=today|7d|30d to return one period.
   const usage = url => {
     const timeZone = url.searchParams.get('timeZone') || process.env.TZ || 'UTC', period = url.searchParams.get('period') || undefined;
@@ -693,6 +707,16 @@ export async function createSelfHostServer(options = {}) {
     if (await migrateAdmin(request, response, path, migration, { url, baseUrl: canonical ?? origin })) return;
     if (await tailcatAdmin(request, response, path, network)) return;
     if (await applicationsAdmin(request, response, path, applications, webhookOrigin(request, origin), { kind: 'admin', hash: hash(cookie(request, adminCookie)) })) return;
+    if (await backupAdmin(request, response, path, configBackup)) return;
+    if (await diagnosticsAdmin(request, response, path, async () => collectHostDiagnostics({
+      dataDir,
+      stateDir: resolve(process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR ?? join(dataDir, 'runtime')),
+      startedAt: bootAt,
+      hostVersion: await readHostVersion(),
+      hostStatus,
+      skills,
+      applications,
+    }))) return;
     if (await adminExtensions(request, response, path, { harness, skills, executionNode, plugins, webhooks, verifyAgent, sharing, federation, mediaSettings, webSettings, webServices, prompts })) return;
     if (method === 'GET' && path === '/admin/api/speech')
       return sendJson(response, 200, speech.publicConfig());
