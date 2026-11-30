@@ -4,6 +4,14 @@
 .auth-mode{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin:14px 0 2px;padding:3px;border-radius:10px;background:#1b1b1b;border:1px solid #333}
 .auth-mode button{border-radius:7px;padding:7px 10px;font-size:13px;background:transparent;color:#aaa;cursor:pointer}
 .auth-mode button.active{background:#2e2e2e;color:#fff}
+.saved-accounts{margin-top:18px;padding-top:14px;border-top:1px solid #2b2b2b}
+.saved-accounts h2{font-size:12px;font-weight:600;opacity:.65;margin:0 0 8px}
+.saved-account-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:9px;background:#1b1b1b;margin-bottom:6px}
+.saved-account-meta{min-width:0;display:grid;gap:2px}
+.saved-account-meta strong{font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.saved-account-meta span{font-size:11px;opacity:.6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.saved-account-actions{display:flex;gap:6px;flex-shrink:0}
+.saved-account-actions button{padding:5px 10px;font-size:12px;border-radius:14px}
 
 @media (prefers-color-scheme:light){
   :root{background:#fff;color:#111}

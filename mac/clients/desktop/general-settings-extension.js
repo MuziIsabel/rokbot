@@ -57,6 +57,7 @@ function RokHostConnection() {
   const [currentPassword, setCurrentPassword] = Q.useState(''), [newPassword, setNewPassword] = Q.useState(''), [confirmPassword, setConfirmPassword] = Q.useState('');
   const [notice, setNotice] = Q.useState('');
   const [localRole, setLocalRole] = Q.useState(null);
+  const [accounts, setAccounts] = Q.useState([]);
   const [busy, setBusy] = Q.useState(false), [error, setError] = Q.useState(''), [status, setStatus] = Q.useState(null);
   const input = Q.useRef(null), submitting = Q.useRef(false), composing = Q.useRef(false), editingRef = Q.useRef(false);
   editingRef.current = editing;
@@ -69,6 +70,9 @@ function RokHostConnection() {
     const req = window.localBot.connectionStatus().then(applyStatus).catch(failure => setError(failure.message));
     if (typeof window.localBot.getLocalStatus === 'function') {
       void window.localBot.getLocalStatus().then(res => { if (res?.role) setLocalRole(res.role); }).catch(() => {});
+    }
+    if (typeof window.localBot.listAccounts === 'function') {
+      void window.localBot.listAccounts().then(res => { if (Array.isArray(res?.accounts)) setAccounts(res.accounts); }).catch(() => {});
     }
     return req;
   };
@@ -177,6 +181,23 @@ function RokHostConnection() {
             l.jsx('span', { 'data-role': localRole === 'member' ? 'member' : 'admin', children: localRole === 'member'
               ? rokText('普通用户 · 只读继承 Host 配置', 'Member · Inherited Host config (read-only)')
               : rokText('管理员 · 可编辑全部配置', 'Admin · Full configuration access') })] })] }),
+        accounts.length > 1 ? l.jsxs('div', { className: 'rok-host-details', children: [
+          l.jsx('div', { className: 'rok-host-detail', children: l.jsx('span', { children: rokText('切换账号', 'Switch account') }) }),
+          ...accounts.map(acc => l.jsxs('div', { className: 'rok-host-detail', children: [
+            l.jsx('span', { children: `${acc.user?.displayName || acc.user?.username || acc.deviceId}${acc.server ? ` (${acc.server})` : ''}` }),
+            acc.active
+              ? l.jsx('span', { children: rokText('当前', 'Active') })
+              : l.jsx('button', { type: 'button', disabled: busy, onClick: async () => {
+                  setBusy(true); setError('');
+                  try {
+                    const res = await window.localBot.switchAccount(acc.id);
+                    if (!res?.ok) throw new Error(res?.error || rokText('切换账号失败', 'Could not switch account'));
+                    setOpen(false);
+                  } catch (failure) { setError(failure?.message || rokText('切换账号失败', 'Could not switch account')); }
+                  finally { setBusy(false); }
+                }, style: { border: '1px solid currentColor', borderRadius: 8, padding: '2px 10px', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12 }, children: rokText('切换', 'Switch') }),
+          ] }, acc.id)),
+        ] }) : null,
         notice ? l.jsx('p', { role: 'status', style: { color: '#62ad87', margin: 0, fontSize: 13 }, children: notice }) : null,
         error ? l.jsx('p', { className: 'rok-host-error', role: 'alert', children: error }) : null,
         l.jsxs('div', { className: 'rok-host-actions rok-host-paired-actions', children: [

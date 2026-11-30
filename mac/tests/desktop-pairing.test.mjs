@@ -343,3 +343,66 @@ test('public Host address defaults to trying Tailcat direct and automatically fa
   assert.equal(restored.config.tailcat, false);
   assert.equal(restored.transport.fallbackUsed, true);
 });
+
+test('desktop credentialStore saves multiple accounts with encrypted tokens, switches cleanly, and removes accounts safely', async t => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'rokbot-multi-acct-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const storage = { isEncryptionAvailable: () => true, encryptString: s => Buffer.from(`enc:${s}`), decryptString: b => b.toString().replace(/^enc:/, '') };
+  const store = connection.credentialStore(profile, storage);
+
+  const adminConn = {
+    server,
+    publicServer: server,
+    preferTailcat: true,
+    deviceId: 'dev-admin',
+    token: 'admin-token-0123456789abcdef',
+    user: { id: 'default', username: 'admin', displayName: 'Admin', role: 'admin' },
+  };
+  const aliceConn = {
+    server,
+    publicServer: server,
+    preferTailcat: true,
+    deviceId: 'dev-alice',
+    token: 'alice-token-0123456789abcdef',
+    user: { id: 'u_alice', username: 'alice', displayName: 'Alice', role: 'member' },
+  };
+  const otherHostConn = {
+    server: 'https://second.invalid',
+    publicServer: 'https://second.invalid',
+    preferTailcat: false,
+    deviceId: 'dev-second',
+    token: 'second-token-0123456789abcdef',
+    user: { id: 'u_alice', username: 'alice', displayName: 'Alice @ Second', role: 'member' },
+  };
+
+  const adminId = await store.saveAccount(adminConn);
+  const aliceId = await store.saveAccount(aliceConn);
+  const secondId = await store.saveAccount(otherHostConn);
+  assert.equal(new Set([adminId, aliceId, secondId]).size, 3, 'same Host different users and different Hosts get distinct keys');
+
+  // listAccounts never leaks raw tokens.
+  const listed = await store.listAccounts();
+  assert.equal(listed.length, 3);
+  assert.ok(listed.every(a => !('token' in a) && !('encryptedToken' in a)));
+  assert.equal(listed.find(a => a.id === secondId).active, true);
+  assert.equal((await store.load()).deviceId, 'dev-second');
+
+  // Switching back to Alice activates her token and user metadata.
+  const switched = await store.switchAccount(aliceId);
+  assert.equal(switched.deviceId, 'dev-alice');
+  assert.equal(switched.token, aliceConn.token);
+  assert.equal(switched.user.username, 'alice');
+  assert.equal((await store.load()).token, aliceConn.token);
+  assert.equal((await store.listAccounts()).find(a => a.id === aliceId).active, true);
+
+  // Removing an inactive account keeps the active connection intact.
+  const remAdmin = await store.removeAccount(adminId);
+  assert.deepEqual(remAdmin, { removed: true, wasActive: false });
+  assert.equal((await store.load()).token, aliceConn.token);
+
+  // Removing the active account clears connection.json cleanly.
+  const remAlice = await store.removeAccount(aliceId);
+  assert.deepEqual(remAlice, { removed: true, wasActive: true });
+  assert.equal(await store.load(), null);
+  assert.equal((await store.listAccounts()).length, 1);
+});

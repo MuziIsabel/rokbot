@@ -107,3 +107,54 @@ disconnect.addEventListener('click', async () => {
   } catch (error) { status.textContent = error?.message || text('连接失败，请重试。', 'Could not connect. Try again.'); status.style.color = '#f09b94'; }
   finally { connect.disabled = false; disconnect.disabled = false; modeCode.disabled = false; modePassword.disabled = false; }
 });
+
+const savedAccountsBox = document.querySelector('#saved-accounts');
+const savedAccountsTitle = document.querySelector('#saved-accounts-title');
+const savedAccountsList = document.querySelector('#saved-accounts-list');
+if (savedAccountsTitle) savedAccountsTitle.textContent = text('已保存的账号（点击切换）', 'Saved accounts');
+
+async function loadSavedAccounts() {
+  if (typeof window.connection?.listAccounts !== 'function' || !savedAccountsBox || !savedAccountsList || typeof document.createElement !== 'function') return;
+  try {
+    const res = await window.connection.listAccounts();
+    const accounts = Array.isArray(res?.accounts) ? res.accounts : [];
+    savedAccountsBox.hidden = accounts.length === 0;
+    if (typeof savedAccountsList.replaceChildren !== 'function') return;
+    const rows = accounts.map(acc => {
+      const row = document.createElement('div');
+      row.className = 'saved-account-row';
+      const meta = document.createElement('div');
+      meta.className = 'saved-account-meta';
+      const title = document.createElement('strong');
+      const label = acc.user?.displayName || acc.user?.username || acc.deviceId;
+      title.textContent = acc.active ? `${label} · ${text('当前', 'Active')}` : label;
+      const sub = document.createElement('span');
+      sub.textContent = acc.server || (acc.tailcat ? 'Tailcat' : '');
+      meta.append(title, sub);
+      const actions = document.createElement('div');
+      actions.className = 'saved-account-actions';
+      const switchBtn = document.createElement('button');
+      switchBtn.type = 'button';
+      switchBtn.textContent = text('切换', 'Switch');
+      switchBtn.disabled = acc.active;
+      switchBtn.onclick = async () => {
+        status.textContent = text('正在切换账号…', 'Switching account…'); status.style.color = '#aaa';
+        const switched = await window.connection.switchAccount(acc.id);
+        if (!switched?.ok) { status.textContent = switched?.error || text('切换失败', 'Switch failed'); status.style.color = '#f09b94'; }
+        else { status.textContent = text('已切换', 'Switched'); void loadSavedAccounts(); }
+      };
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.textContent = text('移除', 'Remove');
+      removeBtn.onclick = async () => {
+        await window.connection.removeAccount(acc.id);
+        void loadSavedAccounts();
+      };
+      actions.append(switchBtn, removeBtn);
+      row.append(meta, actions);
+      return row;
+    });
+    savedAccountsList.replaceChildren(...rows);
+  } catch {}
+}
+void loadSavedAccounts();

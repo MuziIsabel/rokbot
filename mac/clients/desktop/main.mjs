@@ -659,7 +659,7 @@ ipcMain.handle('rokbot-local:pair', async (event, args) => {
           ...nextTransport,
           preferTailcat: true,
         };
-        await store.save(next);
+        await store.saveAccount(next);
       } catch (error) { if (!reuse) await nextTransport.close(); throw error; }
     } else {
       const publicServer = normalizeServer(args.server);
@@ -687,7 +687,7 @@ ipcMain.handle('rokbot-local:pair', async (event, args) => {
       });
       try {
         next = { ...creds, ...nextTransport, publicServer, preferTailcat };
-        await store.save(next);
+        await store.saveAccount(next);
       } catch (error) { await nextTransport.close(); throw error; }
     }
     disposeWorkspace(); if (!reuse) await transport?.close(); transport = nextTransport; config = next; connectionError = '';
@@ -699,6 +699,58 @@ ipcMain.handle('rokbot-local:disconnect', async event => {
   requireConnection(event); await store.clear(); config = null; connectionError = '';
   stopConnection(); await transport?.close(); transport = null; reportConnection(); updateMenu();
   return { ok: true };
+});
+ipcMain.handle('rokbot-local:accounts-list', async event => {
+  requireConnection(event);
+  return { ok: true, accounts: await store.listAccounts(), activeDeviceId: config?.deviceId ?? null };
+});
+ipcMain.handle('rokbot-local:accounts-switch', async (event, payload) => {
+  requireConnection(event);
+  const accountId = typeof payload?.accountId === 'string' ? payload.accountId.trim() : '';
+  if (!accountId) return { ok: false, error: localText('请选择要切换的账号。', 'Select an account to switch to.') };
+  try {
+    const saved = await store.loadAccount(accountId);
+    const nextTransport = saved.publicServer
+      ? await resolveTransportWithFallback({
+          address: saved.publicServer,
+          tryTailcat: saved.preferTailcat !== false,
+          tailcatLink: saved.tailcat ? saved.address : '',
+          token: saved.token,
+          identity: saved.networkIdentity,
+          binary: transportBinary,
+        })
+      : await openTransport(saved.address ?? saved.server, saved.tailcat, { identity: saved.networkIdentity, binary: transportBinary });
+    try {
+      await verifyDevice(nextTransport.server, saved);
+    } catch (error) {
+      await nextTransport.close();
+      throw error;
+    }
+    await store.switchAccount(accountId);
+    const next = { ...saved, ...nextTransport };
+    disposeWorkspace();
+    await transport?.close();
+    transport = nextTransport;
+    config = next;
+    connectionError = '';
+    reportConnection();
+    updateMenu();
+    setTimeout(() => { if (config === next && !quitting) void showWorkspace(); }, 200);
+    return { ok: true, accountId };
+  } catch (error) {
+    return { ok: false, error: error?.message || localText('切换账号失败，请重新登录。', 'Could not switch account. Sign in again.') };
+  }
+});
+ipcMain.handle('rokbot-local:accounts-remove', async (event, payload) => {
+  requireConnection(event);
+  const accountId = typeof payload?.accountId === 'string' ? payload.accountId.trim() : '';
+  if (!accountId) return { ok: false, error: localText('账号 ID 无效。', 'Invalid account id.') };
+  const result = await store.removeAccount(accountId);
+  if (result.wasActive) {
+    config = null; connectionError = '';
+    stopConnection(); await transport?.close(); transport = null; reportConnection(); updateMenu();
+  }
+  return { ok: true, ...result };
 });
 ipcMain.handle('rokbot-local:change-password', async (event, payload) => {
   if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');

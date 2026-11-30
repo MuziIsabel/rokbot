@@ -1841,6 +1841,7 @@ function GrokHostConnection() {
   const [currentPassword, setCurrentPassword] = Q.useState(''), [newPassword, setNewPassword] = Q.useState(''), [confirmPassword, setConfirmPassword] = Q.useState('');
   const [notice, setNotice] = Q.useState('');
   const [localRole, setLocalRole] = Q.useState(null);
+  const [accounts, setAccounts] = Q.useState([]);
   const [busy, setBusy] = Q.useState(false), [error, setError] = Q.useState(''), [status, setStatus] = Q.useState(null);
   const input = Q.useRef(null), submitting = Q.useRef(false), composing = Q.useRef(false), editingRef = Q.useRef(false);
   editingRef.current = editing;
@@ -1853,6 +1854,9 @@ function GrokHostConnection() {
     const req = window.localBot.connectionStatus().then(applyStatus).catch(failure => setError(failure.message));
     if (typeof window.localBot.getLocalStatus === 'function') {
       void window.localBot.getLocalStatus().then(res => { if (res?.role) setLocalRole(res.role); }).catch(() => {});
+    }
+    if (typeof window.localBot.listAccounts === 'function') {
+      void window.localBot.listAccounts().then(res => { if (Array.isArray(res?.accounts)) setAccounts(res.accounts); }).catch(() => {});
     }
     return req;
   };
@@ -1954,6 +1958,23 @@ function GrokHostConnection() {
             $.jsx('span', { 'data-role': localRole === 'member' ? 'member' : 'admin', children: localRole === 'member'
               ? grokText('普通用户 · 只读继承 Host 配置', 'Member · Inherited Host config (read-only)')
               : grokText('管理员 · 可编辑全部配置', 'Admin · Full configuration access') })] })] }),
+        accounts.length > 1 ? $.jsxs('div', { className: 'grok-host-details', children: [
+          $.jsx('div', { className: 'grok-host-detail', children: $.jsx('span', { children: grokText('切换账号', 'Switch account') }) }),
+          ...accounts.map(acc => $.jsxs('div', { className: 'grok-host-detail', children: [
+            $.jsx('span', { children: `${acc.user?.displayName || acc.user?.username || acc.deviceId}${acc.server ? ` (${acc.server})` : ''}` }),
+            acc.active
+              ? $.jsx('span', { children: grokText('当前', 'Active') })
+              : $.jsx('button', { type: 'button', className: 'rok-model-btn', disabled: busy, onClick: async () => {
+                  setBusy(true); setError('');
+                  try {
+                    const res = await window.localBot.switchAccount(acc.id);
+                    if (!res?.ok) throw new Error(res?.error || grokText('切换账号失败', 'Could not switch account'));
+                    setOpen(false);
+                  } catch (failure) { setError(failure?.message || grokText('切换账号失败', 'Could not switch account')); }
+                  finally { setBusy(false); }
+                }, children: grokText('切换', 'Switch') }),
+          ] }, acc.id)),
+        ] }) : null,
         notice ? $.jsx('p', { className: 'grok-host-success', role: 'status', children: notice }) : null,
         error ? $.jsx('p', { className: 'grok-host-error', role: 'alert', children: error }) : null,
         $.jsxs('div', { className: 'grok-host-actions grok-host-paired-actions', children: [

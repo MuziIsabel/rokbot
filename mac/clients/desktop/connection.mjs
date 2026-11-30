@@ -223,12 +223,75 @@ export async function verifyDevice(server, { token, deviceId }, fetcher = fetch)
   throw new Error(rokText('无法验证此 Host 的设备凭据。', 'Could not verify this device with the Host.'));
 }
 
+export function accountKeyFor(config) {
+  const host = config?.publicServer
+    ? normalizeServer(config.publicServer)
+    : (config?.tailcat ? tailcatLink(config.address) : normalizeServer(config?.address ?? config?.server));
+  const identity = (typeof config?.user?.id === 'string' && config.user.id.trim())
+    ? `u:${config.user.id.trim()}`
+    : (typeof config?.user?.username === 'string' && config.user.username.trim())
+      ? `n:${config.user.username.trim().toLowerCase()}`
+      : `d:${String(config?.deviceId ?? '').trim()}`;
+  return createHash('sha256').update(`${host}\0${identity}`).digest('hex').slice(0, 24);
+}
+
 export function credentialStore(profile, safeStorage) {
   const filename = path.join(profile, 'connection.json');
+  const accountsFilename = path.join(profile, 'accounts.json');
   let writes = Promise.resolve();
   const update = task => { writes = writes.catch(() => {}).then(task); return writes; };
   function available() {
     if (!safeStorage.isEncryptionAvailable()) throw new Error(credentialUnavailableText());
+  }
+  function encodeRecord(config) {
+    const record = {
+      version: 1,
+      server: config.tailcat ? '' : normalizeServer(config.address ?? config.server),
+      deviceId: config.deviceId,
+      encryptedToken: safeStorage.encryptString(config.token).toString('base64'),
+    };
+    if (config.publicServer) record.publicServer = normalizeServer(config.publicServer);
+    if (typeof config.preferTailcat === 'boolean') record.preferTailcat = config.preferTailcat;
+    if (config.user && typeof config.user === 'object') record.user = config.user;
+    if (config.tailcat) {
+      record.encryptedNetwork = safeStorage.encryptString(JSON.stringify({
+        tailcat: true,
+        address: tailcatLink(config.address),
+        identity: config.networkIdentity,
+      })).toString('base64');
+    }
+    return record;
+  }
+  function decodeRecord(record) {
+    available();
+    const device = { deviceId: record.deviceId, token: safeStorage.decryptString(Buffer.from(record.encryptedToken, 'base64')) };
+    if (!validDevice(device)) throw new Error(rokText('保存的设备凭证无效。', 'Saved device credentials are invalid.'));
+    const network = record.encryptedNetwork ? JSON.parse(safeStorage.decryptString(Buffer.from(record.encryptedNetwork, 'base64'))) : null;
+    const publicServer = typeof record.publicServer === 'string' && record.publicServer ? normalizeServer(record.publicServer) : '';
+    return {
+      ...device,
+      server: network?.tailcat ? '' : normalizeServer(record.server),
+      address: network?.tailcat ? tailcatLink(network.address) : normalizeServer(record.server),
+      ...(publicServer ? { publicServer } : {}),
+      ...(typeof record.preferTailcat === 'boolean' ? { preferTailcat: record.preferTailcat } : {}),
+      ...(record.user && typeof record.user === 'object' ? { user: record.user } : {}),
+      tailcat: network?.tailcat === true,
+      networkIdentity: network?.identity,
+    };
+  }
+  async function writeAtomic(target, data) {
+    await mkdir(profile, { recursive: true, mode: 0o700 });
+    try {
+      await writeFile(`${target}.tmp`, JSON.stringify(data), { mode: 0o600 });
+      await rename(`${target}.tmp`, target);
+    } catch (error) { await rm(`${target}.tmp`, { force: true }).catch(() => {}); throw error; }
+  }
+  async function readAccountsRaw() {
+    try {
+      const parsed = JSON.parse(await readFile(accountsFilename, 'utf8'));
+      if (parsed && typeof parsed === 'object' && Array.isArray(parsed.accounts)) return parsed;
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    return { version: 1, activeId: null, accounts: [] };
   }
   return {
     async load() {
@@ -236,33 +299,82 @@ export function credentialStore(profile, safeStorage) {
       let record;
       try { record = JSON.parse(await readFile(filename, 'utf8')); }
       catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-      available();
-      const device = { deviceId: record.deviceId, token: safeStorage.decryptString(Buffer.from(record.encryptedToken, 'base64')) };
-      if (!validDevice(device)) throw new Error(rokText('保存的设备凭证无效。', 'Saved device credentials are invalid.'));
-      const network = record.encryptedNetwork ? JSON.parse(safeStorage.decryptString(Buffer.from(record.encryptedNetwork, 'base64'))) : null;
-      const publicServer = typeof record.publicServer === 'string' && record.publicServer ? normalizeServer(record.publicServer) : '';
-      return { ...device, server: network?.tailcat ? '' : normalizeServer(record.server),
-        address: network?.tailcat ? tailcatLink(network.address) : normalizeServer(record.server),
-        ...(publicServer ? { publicServer } : {}),
-        ...(typeof record.preferTailcat === 'boolean' ? { preferTailcat: record.preferTailcat } : {}),
-        ...(record.user && typeof record.user === 'object' ? { user: record.user } : {}),
-        tailcat: network?.tailcat === true, networkIdentity: network?.identity };
+      return decodeRecord(record);
     },
     save: config => update(async () => {
       available();
-      await mkdir(profile, { recursive: true, mode: 0o700 });
-      const record = { version: 1, server: config.tailcat ? '' : normalizeServer(config.address ?? config.server), deviceId: config.deviceId,
-        encryptedToken: safeStorage.encryptString(config.token).toString('base64') };
-      if (config.publicServer) record.publicServer = normalizeServer(config.publicServer);
-      if (typeof config.preferTailcat === 'boolean') record.preferTailcat = config.preferTailcat;
-      if (config.user && typeof config.user === 'object') record.user = config.user;
-      if (config.tailcat) record.encryptedNetwork = safeStorage.encryptString(JSON.stringify({ tailcat: true,
-        address: tailcatLink(config.address), identity: config.networkIdentity })).toString('base64');
-      try {
-        await writeFile(`${filename}.tmp`, JSON.stringify(record), { mode: 0o600 });
-        await rename(`${filename}.tmp`, filename);
-      } catch (error) { await rm(`${filename}.tmp`, { force: true }).catch(() => {}); throw error; }
+      await writeAtomic(filename, encodeRecord(config));
     }),
     clear: () => update(() => rm(filename, { force: true })),
+    saveAccount: config => update(async () => {
+      available();
+      const id = accountKeyFor(config);
+      const record = encodeRecord(config);
+      await writeAtomic(filename, record);
+      const state = await readAccountsRaw();
+      const entry = {
+        id,
+        savedAt: new Date().toISOString(),
+        record,
+      };
+      const idx = state.accounts.findIndex(item => item?.id === id);
+      if (idx >= 0) state.accounts[idx] = entry;
+      else state.accounts.push(entry);
+      state.activeId = id;
+      await writeAtomic(accountsFilename, state);
+      return id;
+    }),
+    async listAccounts() {
+      await writes.catch(() => {});
+      const state = await readAccountsRaw();
+      const out = [];
+      for (const item of state.accounts) {
+        if (!item?.id || !item.record) continue;
+        const rec = item.record;
+        out.push({
+          id: item.id,
+          deviceId: rec.deviceId,
+          server: rec.publicServer || rec.server || '',
+          publicServer: rec.publicServer || '',
+          tailcat: Boolean(rec.encryptedNetwork),
+          preferTailcat: rec.preferTailcat !== undefined ? rec.preferTailcat === true : Boolean(rec.encryptedNetwork),
+          user: rec.user ?? null,
+          active: state.activeId === item.id,
+          savedAt: item.savedAt ?? null,
+        });
+      }
+      return out;
+    },
+    async loadAccount(accountId) {
+      await writes.catch(() => {});
+      const state = await readAccountsRaw();
+      const entry = state.accounts.find(item => item?.id === accountId);
+      if (!entry?.record) throw new Error(rokText('未找到已保存的账号连接。', 'Saved account connection not found.'));
+      return { id: entry.id, ...decodeRecord(entry.record) };
+    },
+    switchAccount: accountId => update(async () => {
+      available();
+      const state = await readAccountsRaw();
+      const entry = state.accounts.find(item => item?.id === accountId);
+      if (!entry?.record) throw new Error(rokText('未找到已保存的账号连接。', 'Saved account connection not found.'));
+      const decoded = decodeRecord(entry.record);
+      state.activeId = entry.id;
+      await writeAtomic(filename, entry.record);
+      await writeAtomic(accountsFilename, state);
+      return { id: entry.id, ...decoded };
+    }),
+    removeAccount: accountId => update(async () => {
+      const state = await readAccountsRaw();
+      const idx = state.accounts.findIndex(item => item?.id === accountId);
+      if (idx < 0) return { removed: false, wasActive: false };
+      state.accounts.splice(idx, 1);
+      const wasActive = state.activeId === accountId;
+      if (wasActive) {
+        state.activeId = null;
+        await rm(filename, { force: true });
+      }
+      await writeAtomic(accountsFilename, state);
+      return { removed: true, wasActive };
+    }),
   };
 }
