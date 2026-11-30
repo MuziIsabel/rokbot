@@ -76,7 +76,7 @@ test('pairing form preserves an active IME composition and submits the entire no
   assert.equal(field.value, key);
   fields.get('#server').value = server;
   await submit();
-  assert.deepEqual(requests, [{ address: server, code: key, tailcat: false, edit: false, mode: 'code' }]);
+  assert.deepEqual(requests, [{ address: server, code: key, tailcat: true, edit: false, mode: 'code' }]);
 });
 
 test('the pairing window can retry a saved transport without a new code or explicitly forget it', async t => {
@@ -144,13 +144,14 @@ test('account password pairing sends username and password, defaults to account 
   assert.equal(fields.get('#password').disabled, false);
   assert.equal(fields.get('#username').disabled, false);
   assert.equal(fields.get('#key').disabled, true);
-  assert.equal(fields.get('#server').type, 'url');
+  assert.equal(fields.get('#server').type, 'text', 'Host input accepts public URLs and Tailcat links regardless of toggle');
   fields.get('#tailcat').checked = true;
   fields.get('#tailcat').onchange();
   assert.equal(fields.get('#server').type, 'text');
+  assert.equal(fields.get('#server').placeholder, 'https://bot.example.com');
   fields.get('#tailcat').checked = false;
   fields.get('#tailcat').onchange();
-  assert.equal(fields.get('#server').type, 'url');
+  assert.equal(fields.get('#server').type, 'text');
 
   fields.get('#username').value = 'alice';
   fields.get('#password').value = secret;
@@ -265,4 +266,80 @@ test('unusable saved credentials do not activate a workspace and a failed replac
   }
   await store.save(record);
   assert.equal((await store.load()).token, token);
+});
+
+test('public Host address defaults to trying Tailcat direct and automatically falls back to public URL on failure', async t => {
+  const tcId = `tc${'a'.repeat(32)}`;
+  const tcLink = `tailcat://connect/${tcId}?port=8000`;
+
+  // 1) connect.js checks "Try Tailcat direct" by default on a fresh unpaired screen.
+  const { fields } = await formFixture(t, {});
+  assert.equal(fields.get('#tailcat').checked, true, 'Try Tailcat direct must be enabled by default');
+  assert.equal(fields.get('#server').placeholder, 'https://bot.example.com');
+
+  // 2) Public URL + tryTailcat=true discovers Tailcat from /connect/status and upgrades when healthy.
+  const statusFetcher = async (url) => {
+    assert.equal(url, `${server}/connect/status`);
+    return Response.json({ connected: true, tailcat: { enabled: true, ready: true, link: tcLink } });
+  };
+  const upgraded = await connection.resolveTransportWithFallback({
+    address: server,
+    tryTailcat: true,
+    token,
+    fetcher: statusFetcher,
+    open: async (addr, enabled) => enabled
+      ? { server: 'http://127.0.0.1:41234', address: addr, tailcat: true, close: async () => {} }
+      : { server: addr, address: addr, tailcat: false, close: async () => {} },
+  });
+  assert.equal(upgraded.tailcat, true);
+  assert.equal(upgraded.fallbackUsed, false);
+  assert.equal(upgraded.publicServer, server);
+  assert.equal(upgraded.server, 'http://127.0.0.1:41234');
+
+  // 3) If Tailcat startup fails, seamlessly falls back to the public URL.
+  const fallbackOnErr = await connection.resolveTransportWithFallback({
+    address: server,
+    tryTailcat: true,
+    tailcatLink: tcLink,
+    open: async (addr, enabled) => {
+      if (enabled) throw new Error('tailcat helper unavailable');
+      return { server: addr, address: addr, tailcat: false, close: async () => {} };
+    },
+  });
+  assert.equal(fallbackOnErr.tailcat, false);
+  assert.equal(fallbackOnErr.fallbackUsed, true);
+  assert.equal(fallbackOnErr.server, server);
+  assert.equal(fallbackOnErr.publicServer, server);
+
+  // 4) If tryTailcat=false, connects directly without fetching /connect/status.
+  let fetchCalled = false;
+  const directOnly = await connection.resolveTransportWithFallback({
+    address: server,
+    tryTailcat: false,
+    token,
+    fetcher: async () => { fetchCalled = true; return Response.json({}); },
+    open: async (addr, enabled) => {
+      assert.equal(enabled, false);
+      return { server: addr, address: addr, tailcat: false, close: async () => {} };
+    },
+  });
+  assert.equal(fetchCalled, false);
+  assert.equal(directOnly.tailcat, false);
+  assert.equal(directOnly.fallbackUsed, false);
+  assert.equal(directOnly.server, server);
+
+  // 5) restoreConnection falls back to saved publicServer if Tailcat fails on startup.
+  const savedWithFallback = { ...record, tailcat: true, address: tcLink, publicServer: server, preferTailcat: true };
+  const restored = await connection.restoreConnection(
+    { load: async () => savedWithFallback },
+    'fixture-helper',
+    async (addr, enabled) => {
+      if (enabled) throw new Error('offline');
+      return { server: addr, address: addr, tailcat: false, close: async () => {} };
+    },
+  );
+  assert.equal(restored.connectionError, '');
+  assert.equal(restored.config.server, server);
+  assert.equal(restored.config.tailcat, false);
+  assert.equal(restored.transport.fallbackUsed, true);
 });

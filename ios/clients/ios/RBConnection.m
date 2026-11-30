@@ -581,9 +581,9 @@ BOOL RBShowRequiredPairing(void) {
   self.address = [self field:@"https://bot.example.com" secure:NO];
   self.address.keyboardType = UIKeyboardTypeURL;
   self.address.text = RBNetworkAddress().length ? RBNetworkAddress() : [NSUserDefaults.standardUserDefaults stringForKey:RBURLKey];
-  self.tailcat = [UISwitch new]; self.tailcat.on = RBNetworkEnabled();
+  self.tailcat = [UISwitch new]; self.tailcat.on = RBConnection.shared.deviceToken.length ? RBNetworkEnabled() : YES;
   self.tailcat.accessibilityIdentifier = @"rokbot.host.tailcat";
-  UILabel *networkLabel = [self label:@"Tailcat" size:17 weight:UIFontWeightMedium];
+  UILabel *networkLabel = [self label:RBL(@"尝试 Tailcat 直连", @"Try Tailcat direct") size:16 weight:UIFontWeightMedium];
   UIButton *scan = [UIButton buttonWithType:UIButtonTypeSystem];
   [scan setImage:[UIImage systemImageNamed:@"qrcode.viewfinder"] forState:UIControlStateNormal];
   scan.tintColor = UIColor.labelColor; scan.accessibilityLabel = RBL(@"扫描连接二维码", @"Scan connection code");
@@ -660,7 +660,7 @@ BOOL RBShowRequiredPairing(void) {
   RBPresentNetworkScanner(self, ^(NSString *address) { self.address.text = address; self.tailcat.on = YES; [self networkChanged]; });
 }
 - (void)editConnection { self.editingConnection = YES; [self renderConnection]; }
-- (void)networkChanged { self.address.placeholder = self.tailcat.on ? @"tailcat://connect/…" : @"https://bot.example.com"; }
+- (void)networkChanged { self.address.placeholder = @"https://bot.example.com"; }
 - (void)finishPairing:(void (^)(void))completion {
   if (self.required) {
     RBDismissRequiredPairing();
@@ -731,8 +731,10 @@ BOOL RBShowRequiredPairing(void) {
 - (void)pair {
   NSString *address = [self.address.text
       stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  BOOL explicitTailcat = [address hasPrefix:@"tailcat://"] ||
+      ([address hasPrefix:@"tc"] && address.length >= 32 && ![address containsString:@"://"]);
   NSError *networkError = nil;
-  NSString *base = RBNetworkPrepare(address, self.tailcat.on, &networkError);
+  NSString *base = RBNetworkPrepare(address, explicitTailcat, &networkError);
   if (!base) { [self fail:networkError.localizedDescription]; return; }
   if (self.editingConnection) { [self updateConnection:base]; return; }
   BOOL passwordMode = (self.authMode.selectedSegmentIndex == 0);
@@ -834,12 +836,24 @@ BOOL RBShowRequiredPairing(void) {
                   NSString *gatewayStr = RBConnAsString(result[@"gatewayUrl"]) ?: @"";
                   NSURLComponents *gateway =
                       [NSURLComponents componentsWithString:gatewayStr];
-                  if (!token.length || (!strong.tailcat.on && ![gateway.URL.absoluteString isEqual:base])) {
+                  if (!token.length || (!explicitTailcat && ![gateway.URL.absoluteString isEqual:base])) {
                     [strong fail:RBL(@"Host 配置不匹配。", @"Host configuration does not match.")];
                     return;
                   }
+                  NSString *effectiveBase = base;
+                  NSString *discoveredTailcat = RBConnAsString(result[@"tailcatLink"]);
+                  if (!explicitTailcat && strong.tailcat.on && discoveredTailcat.length) {
+                    NSError *tcError = nil;
+                    NSString *tcBase = RBNetworkPrepare(discoveredTailcat, YES, &tcError);
+                    if (tcBase.length) {
+                      effectiveBase = tcBase;
+                    } else {
+                      RBNetworkRollback();
+                      RBNetworkPrepare(address, NO, nil);
+                    }
+                  }
                   NSError *bundleError = nil;
-                  NSURL *bundle = [RBHermes writeGateway:base
+                  NSURL *bundle = [RBHermes writeGateway:effectiveBase
                                                    token:token
                                                resources:RBConnection.shared.resourcesURL
                                                    error:&bundleError];
@@ -854,7 +868,7 @@ BOOL RBShowRequiredPairing(void) {
                   [NSUserDefaults.standardUserDefaults setObject:RBNetworkAddress() forKey:RBURLKey];
                   [NSUserDefaults.standardUserDefaults setObject:RBConnAsString(result[@"deviceId"]) ?: @""
                                                           forKey:@"RokBotLocal.deviceId"];
-                  RBConnection.shared.serverURL = base;
+                  RBConnection.shared.serverURL = effectiveBase;
                   RBConnection.shared.deviceToken = token;
                   RBRestoreProfileCache();
                   RBConnection.shared.gatewayBundleURL = bundle;

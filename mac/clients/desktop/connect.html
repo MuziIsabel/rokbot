@@ -2,7 +2,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:">
 <title>RokBot</title><link rel="stylesheet" href="connect.css"></head>
 <body><div class="drag"></div><main><img class="icon" src="icon.png" alt="RokBot"><h1></h1>
-<form id="form"><label class="network-toggle">Tailcat <input id="tailcat" type="checkbox" role="switch"></label><label for="server"></label><input id="server" type="url" placeholder="https://bot.example.com" required autocomplete="url" spellcheck="false">
+<form id="form"><label for="server"></label><input id="server" type="text" placeholder="https://bot.example.com" required autocomplete="url" spellcheck="false"><label class="network-toggle"><span id="tailcat-label"></span> <input id="tailcat" type="checkbox" role="switch" checked></label>
 <div class="auth-mode" role="group"><button id="mode-password" type="button" class="active" aria-pressed="true"></button><button id="mode-code" type="button" aria-pressed="false"></button></div>
 <div id="password-group"><label for="username"></label><input id="username" type="text" maxlength="64" autocomplete="username" autocapitalize="off" spellcheck="false"><label for="password"></label><input id="password" type="password" maxlength="128" autocomplete="current-password" required spellcheck="false"></div>
 <div id="key-group" hidden><label for="key"></label><input id="key" type="text" maxlength="32" pattern="[A-Za-z0-9]{6}" autocapitalize="characters" autocomplete="off" spellcheck="false"></div>

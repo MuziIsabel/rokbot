@@ -4,7 +4,7 @@ import { readFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rokText as localText, setLocaleSource } from './i18n.mjs';
-import { credentialStore, credentialUnavailableText, finishPairingWindow, pair, verifyDevice, openTransport, restoreConnection, savedConnectionMatches } from './connection.mjs';
+import { credentialStore, credentialUnavailableText, finishPairingWindow, isTailcatAddress, normalizeServer, pair, verifyDevice, openTransport, resolveTransportWithFallback, restoreConnection, savedConnectionMatches } from './connection.mjs';
 import { APP_USER_MODEL_ID, canRegisterDesktopIntegration, connectWindowChrome, createTray, ensureStartMenuShortcut, initialLink, isLinux, isWindows,
   normalizeDesktopWindowTitle, resolveDesktopProfile, windowChrome, windowHandlers, windowIcon } from './platform.mjs';
 import { createGateway } from './gateway.mjs';
@@ -128,7 +128,9 @@ function disposeWorkspace() {
 }
 function connectionStatus() {
   const role = config?.user?.role ?? null;
-  return { paired: Boolean(config), connected: Boolean(transport && config), server: config?.address ?? config?.server,
+  return { paired: Boolean(config), connected: Boolean(transport && config), server: config?.publicServer || config?.address || config?.server,
+    publicServer: config?.publicServer || (!config?.tailcat ? config?.server || '' : ''),
+    preferTailcat: config ? (config.preferTailcat !== undefined ? config.preferTailcat === true : config.tailcat === true) : true,
     tailcat: config?.tailcat === true, transportPath: transport?.tunnel?.status.path ?? 'direct',
     ...(role ? { role, hostConfigReadOnly: role === 'member' } : {}),
     state: transport && config ? gateway?.getState() ?? 'connecting' : 'disconnected',
@@ -626,35 +628,71 @@ ipcMain.handle('rokbot-local:voice-preference', async (event, enabled) => {
 ipcMain.handle('rokbot-local:pair', async (event, args) => {
   requireConnection(event);
   try {
-    const saved = config, editing = args.edit === true, tunneled = args.tailcat === true, mode = args.mode === 'password' ? 'password' : 'code';
-    if (editing && !savedConnectionMatches(saved, args.server, tunneled))
-      throw new Error(localText('更改 Host 地址需要新的配对码。', 'Enter a new pairing code to change the Host address.'));
+    const saved = config, editing = args.edit === true;
+    const explicitTailcat = isTailcatAddress(args.server);
+    const preferTailcat = explicitTailcat || args.tailcat !== false;
+    const mode = args.mode === 'password' ? 'password' : 'code';
+    if (editing && !savedConnectionMatches(saved, args.server, preferTailcat))
+      throw new Error(localText('更改 Host 地址需要重新登录或配对。', 'Sign in or enter a new pairing code to change the Host address.'));
     // Check the keychain before consuming a one-use pairing Key.
     if (!safeStorage.isEncryptionAvailable()) throw new Error(credentialUnavailableText());
-    const reuse = editing && tunneled && transport?.tunnel?.status.state === 'ready';
-    const nextTransport = reuse ? transport : await openTransport(args.server, tunneled,
-      { binary: transportBinary, identity: editing && tunneled ? saved.networkIdentity : undefined });
+    let nextTransport;
     let next;
-    try {
+    let reuse = false;
+    if (explicitTailcat) {
+      reuse = editing && saved?.tailcat === true && transport?.tunnel?.status.state === 'ready';
+      nextTransport = reuse ? transport : await openTransport(args.server, true,
+        { binary: transportBinary, identity: editing ? saved.networkIdentity : undefined });
+      try {
+        if (editing) {
+          if (config !== saved) throw new Error(localText('连接已更改，请重试。', 'Connection changed. Try again.'));
+          await verifyDevice(nextTransport.server, saved);
+          if (config !== saved) throw new Error(localText('连接已更改，请重试。', 'Connection changed. Try again.'));
+          next = { ...saved, ...nextTransport, preferTailcat: true };
+        } else next = {
+          ...await pair(
+            nextTransport.server,
+            mode === 'password' ? (args.password ?? args.key) : args.key,
+            fetch,
+            { tunneled: true, mode, username: typeof args.username === 'string' ? args.username : '' },
+          ),
+          ...nextTransport,
+          preferTailcat: true,
+        };
+        await store.save(next);
+      } catch (error) { if (!reuse) await nextTransport.close(); throw error; }
+    } else {
+      const publicServer = normalizeServer(args.server);
+      let creds;
       if (editing) {
         if (config !== saved) throw new Error(localText('连接已更改，请重试。', 'Connection changed. Try again.'));
-        await verifyDevice(nextTransport.server, saved);
+        await verifyDevice(publicServer, saved);
         if (config !== saved) throw new Error(localText('连接已更改，请重试。', 'Connection changed. Try again.'));
-        next = { ...saved, ...nextTransport };
-      } else next = {
-        ...await pair(
-          nextTransport.server,
+        creds = saved;
+      } else {
+        creds = await pair(
+          publicServer,
           mode === 'password' ? (args.password ?? args.key) : args.key,
           fetch,
-          { tunneled: nextTransport.tailcat, mode, username: typeof args.username === 'string' ? args.username : '' },
-        ),
-        ...nextTransport,
-      };
-      await store.save(next);
-    } catch (error) { if (!reuse) await nextTransport.close(); throw error; }
+          { tunneled: false, mode, username: typeof args.username === 'string' ? args.username : '' },
+        );
+      }
+      nextTransport = await resolveTransportWithFallback({
+        address: publicServer,
+        tryTailcat: preferTailcat,
+        tailcatLink: creds.tailcatLink ?? '',
+        token: creds.token,
+        identity: editing ? saved?.networkIdentity : undefined,
+        binary: transportBinary,
+      });
+      try {
+        next = { ...creds, ...nextTransport, publicServer, preferTailcat };
+        await store.save(next);
+      } catch (error) { await nextTransport.close(); throw error; }
+    }
     disposeWorkspace(); if (!reuse) await transport?.close(); transport = nextTransport; config = next; connectionError = '';
     setTimeout(() => { if (config === next && !quitting) void showWorkspace(); }, 200);
-    return { ok: true };
+    return { ok: true, tailcat: next.tailcat === true, fallbackUsed: nextTransport.fallbackUsed === true };
   } catch (error) { return { ok: false, error: error.message }; }
 });
 ipcMain.handle('rokbot-local:disconnect', async event => {

@@ -61,7 +61,7 @@ public class PairingActivity extends Activity {
     private TextView mDirectTabBtn;
     private TextView mTailcatTabBtn;
     private View mScanRow;
-    private boolean mTailcatMode = false;
+    private boolean mTailcatMode = true;
     private boolean mUsePasswordMode = true;
     private boolean mEditingConnection = false;
     /** "添加新连接": full pairing while another connection stays saved in the history. */
@@ -104,7 +104,7 @@ public class PairingActivity extends Activity {
                 return;
             }
         }
-        mTailcatMode = Storage.isTailcatEnabled(this);
+        mTailcatMode = Storage.isPaired(this) ? Storage.isTailcatEnabled(this) : true;
         if (savedInstanceState != null) {
             mTailcatMode = savedInstanceState.getBoolean("state_tailcat", mTailcatMode);
             mUsePasswordMode = savedInstanceState.getBoolean("state_pwd_mode", true);
@@ -507,8 +507,8 @@ public class PairingActivity extends Activity {
         tcRow.setPadding(0, UiChrome.dp(this, 6), 0, UiChrome.dp(this, 6));
         TextView tcLabel = new TextView(this);
         tcLabel.setText(TailcatBridge.isAvailable()
-                ? "Tailcat"
-                : Localize.t(this, "Tailcat (未检测到原生库)", "Tailcat (N/A)"));
+                ? Localize.t(this, "尝试 Tailcat 直连（失败自动回退公网）", "Try Tailcat direct (auto-fallback)")
+                : Localize.t(this, "尝试 Tailcat 直连 (未检测到原生库)", "Try Tailcat direct (N/A)"));
         tcLabel.setTextColor(p.textPrimary);
         tcLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         tcLabel.setTypeface(Typeface.DEFAULT_BOLD);
@@ -774,15 +774,11 @@ public class PairingActivity extends Activity {
     }
 
     private void updateModeTabs(UiChrome.Palette p) {
-        if (mTailcatMode) {
-            if (mHostInput != null) mHostInput.setHint("tailcat://connect/…");
-            if (mScanRow != null) mScanRow.setVisibility(View.GONE);
-            if (mScanResultsBox != null) mScanResultsBox.setVisibility(View.GONE);
-        } else {
-            if (mHostInput != null) mHostInput.setHint("https://bot.example.com");
-            if (mScanRow != null) mScanRow.setVisibility(View.VISIBLE);
-            if (mScanResultsBox != null) mScanResultsBox.setVisibility(View.VISIBLE);
-        }
+        String currentInput = mHostInput != null ? mHostInput.getText().toString().trim() : "";
+        boolean explicitTc = TailcatManager.looksLikeTailcatInput(currentInput);
+        if (mHostInput != null) mHostInput.setHint("https://bot.example.com");
+        if (mScanRow != null) mScanRow.setVisibility(explicitTc ? View.GONE : View.VISIBLE);
+        if (mScanResultsBox != null) mScanResultsBox.setVisibility(explicitTc ? View.GONE : View.VISIBLE);
     }
 
     private void pasteFromClipboard() {

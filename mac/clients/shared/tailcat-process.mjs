@@ -6,6 +6,11 @@ function defaultTailcatBinary() {
   return fileURLToPath(new URL('../../dist/network/rokbot-tailcat', import.meta.url));
 }
 
+export function isTailcatAddress(value) {
+  const input = String(value ?? '').trim();
+  return /^tailcat:\/\/connect\//i.test(input) || /^tc[A-Za-z0-9_-]{30,16384}$/.test(input);
+}
+
 export function tailcatLink(value) {
   const input = String(value ?? '').trim();
   if (/^tc[A-Za-z0-9_-]{30,16384}$/.test(input)) return `tailcat://connect/${input}?port=8000`;
@@ -19,11 +24,12 @@ export function tailcatLink(value) {
 
 /** One helper owns one listener. Restart on the same local port, without replaying requests. */
 export class TailcatProcess {
-  constructor(config, { binary, onIdentity = async () => {}, onStatus = () => {} } = {}) {
+  constructor(config, { binary, onIdentity = async () => {}, onStatus = () => {}, startTimeoutMs = 45000 } = {}) {
     this.config = { ...config };
     if (config.mode === 'forward') this.config.link = tailcatLink(config.link);
     this.binary = binary ?? process.env.ROKBOT_TAILCAT_BINARY ?? defaultTailcatBinary();
     this.onIdentity = onIdentity; this.onStatus = onStatus;
+    this.startTimeoutMs = Number.isFinite(startTimeoutMs) && startTimeoutMs > 0 ? startTimeoutMs : 45000;
     this.status = { state: 'disabled', path: 'unknown' }; this.closed = false; this.failures = 0;
   }
   async start() {
@@ -39,7 +45,7 @@ export class TailcatProcess {
       const child = spawn(this.binary, [], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
       this.child = child;
       const lines = createInterface({ input: child.stdout });
-      const timeout = setTimeout(() => { child.kill('SIGTERM'); fail(); }, 45000); timeout.unref();
+      const timeout = setTimeout(() => { child.kill('SIGTERM'); fail(); }, this.startTimeoutMs); timeout.unref();
       const fail = () => {
         if (!settled) { settled = true; clearTimeout(timeout); reject(new Error('Tailcat connection unavailable')); }
       };

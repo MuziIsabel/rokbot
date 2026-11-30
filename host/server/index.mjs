@@ -1470,6 +1470,7 @@ export async function createSelfHostServer(options = {}) {
         limiter,
         legacyBundleIdFor: id => push.bundleIdOf(id),
         onPaired: cleanupPairedResult,
+        getTailcatLink: () => network.listener?.status?.link ?? null,
       });
     }
     if (request.method === 'GET' && ['/local/notification-settings', '/local/notification-settings/events'].includes(path)) {
@@ -1630,6 +1631,7 @@ export async function createSelfHostServer(options = {}) {
         });
       }
       const found = device(request, web);
+      const tcLink = network.listener?.status?.link ?? null;
       return sendJson(response, 200, {
         ok: true,
         brand: "RokBot",
@@ -1642,6 +1644,11 @@ export async function createSelfHostServer(options = {}) {
         platform: found.platform,
         userId: found.userId,
         role: found.role,
+        tailcat: {
+          enabled: Boolean(network.store.value.enabled),
+          ready: Boolean(tcLink),
+          link: tcLink,
+        },
       });
     }
     if (request.method === "GET" && path === "/local/status") {

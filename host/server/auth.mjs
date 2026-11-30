@@ -1048,6 +1048,7 @@ export async function handleConnectPair({
   limiter,
   legacyBundleIdFor = null,
   onPaired = null,
+  getTailcatLink = null,
 }) {
   check(federation.role() === "primary", 403, "Connect to the primary Host");
   limiter.check(`pair:${request.socket.remoteAddress}`, 6);
@@ -1062,11 +1063,13 @@ export async function handleConnectPair({
     await onPaired(result);
   }
   const pairedUser = typeof auth.user === "function" ? auth.user(result.userId) : null;
+  const tailcatLink = typeof getTailcatLink === "function" ? getTailcatLink() : null;
   return sendJson(response, 201, {
     deviceId: result.deviceId,
     token: result.token,
     gatewayUrl: origin,
     notificationUrl: `${origin}/notifications/events`,
+    ...(tailcatLink ? { tailcatLink } : {}),
     user: pairedUser
       ? {
           id: pairedUser.id,

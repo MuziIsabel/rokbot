@@ -224,11 +224,13 @@ public class HostApiClient {
             payload.put("pairingKey", trimmedKey);
         }
 
+        boolean explicitTailcat = TailcatManager.looksLikeTailcatInput(rawAddress);
+        boolean tryTailcat = isTailcat || explicitTailcat;
         TailcatManager.TunnelSession pending = null;
         boolean committed = false;
         String server;
         String canonicalAddress;
-        if (isTailcat) {
+        if (explicitTailcat) {
             canonicalAddress = TailcatManager.normalizeLink(context, rawAddress);
             String existingId = Storage.getTailcatIdentity(context);
             pending = TailcatManager.get().startPending(context, canonicalAddress, existingId);
@@ -278,11 +280,27 @@ public class HostApiClient {
                 throw new ApiException(502, Localize.t(context, "Host 返回了无效的设备凭证。", "Host returned invalid device credentials."));
             }
             String reportedGatewayUrl = !gatewayRaw.isEmpty() ? normalizeServerUrl(gatewayRaw) : "";
-            if (isTailcat) {
+            if (explicitTailcat) {
                 TailcatManager.get().commitPending(pending);
                 committed = true;
                 return new PairResult(deviceId, token, canonicalAddress, notificationUrl, true, canonicalAddress, pending.identityJson, reportedGatewayUrl);
             } else {
+                String discoveredTailcat = UiChrome.jsonStr(json, "tailcatLink").trim();
+                if (tryTailcat && !discoveredTailcat.isEmpty() && TailcatBridge.isAvailable()) {
+                    TailcatManager.TunnelSession autoTunnel = null;
+                    try {
+                        String tcLink = TailcatManager.normalizeLink(context, discoveredTailcat);
+                        String existingId = Storage.getTailcatIdentity(context);
+                        autoTunnel = TailcatManager.get().startPending(context, tcLink, existingId);
+                        checkStatus(autoTunnel.localUrl, token);
+                        TailcatManager.get().commitPending(autoTunnel);
+                        return new PairResult(deviceId, token, tcLink, notificationUrl, true, tcLink, autoTunnel.identityJson, server);
+                    } catch (Throwable ignored) {
+                        if (autoTunnel != null) {
+                            try { TailcatManager.get().dropPending(autoTunnel); } catch (Throwable ignoredDrop) {}
+                        }
+                    }
+                }
                 return new PairResult(deviceId, token, server, notificationUrl, false, server, "", reportedGatewayUrl);
             }
         } finally {
