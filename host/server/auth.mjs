@@ -43,6 +43,28 @@ function keepNewestOf(list, userId, limit) {
   });
 }
 
+const publicInvite = (invite) =>
+  invite
+    ? {
+        id: invite.id,
+        role: invite.role === "admin" ? "admin" : "member",
+        boxPreset: invite.boxPreset === "high" ? "high" : "standard",
+        note: invite.note ?? "",
+        createdBy: invite.createdBy ?? PRIMARY_USER_ID,
+        createdAt: invite.createdAt ?? null,
+        expiresAt: new Date(invite.expiresAt).toISOString(),
+        usedAt: invite.usedAt ?? null,
+        usedByUserId: invite.usedByUserId ?? null,
+        status: invite.usedAt
+          ? "used"
+          : invite.expiresAt <= Date.now()
+            ? "expired"
+            : "active",
+      }
+    : null;
+
+const MAX_ACTIVE_INVITES = 200;
+
 const publicUser = (user) =>
   user
     ? {
@@ -171,6 +193,7 @@ export class Auth {
       sessions: [],
       devices: [],
       pairing: [],
+      invites: [],
     });
   }
 
@@ -452,6 +475,116 @@ export class Auth {
       state.pairing = state.pairing.filter((p) => ownerOf(p) !== userId);
     });
     return { ok: true, user: updated };
+  }
+
+  async createInvite({
+    role = "member",
+    expiresHours = 72,
+    boxPreset = "standard",
+    note = "",
+    createdBy = PRIMARY_USER_ID,
+  } = {}) {
+    check(this.initialized, 409, "请先设置管理员");
+    check(VALID_ROLES.has(role), 400, "邀请角色无效，应为 admin 或 member");
+    const hours = Number(expiresHours);
+    check(Number.isInteger(hours) && hours >= 1 && hours <= 720, 400, "邀请有效期需为 1–720 小时");
+    check(boxPreset === "standard" || boxPreset === "high", 400, "Box 规格仅支持 standard 或 high");
+    check(typeof note === "string" && note.length <= 120 && !/[\r\n\0]/.test(note), 400, "邀请备注过长或包含非法字符");
+    const rawToken = secret();
+    const tokenHash = hash(rawToken);
+    let created;
+    await this.store.mutate((state) => {
+      state.invites ??= [];
+      const nowMs = Date.now();
+      const retainCutoff = nowMs - 30 * 24 * 60 * 60_000;
+      state.invites = state.invites.filter((item) => item && (item.expiresAt > retainCutoff || !item.usedAt));
+      const activeCount = state.invites.filter((item) => !item.usedAt && item.expiresAt > nowMs).length;
+      check(activeCount < MAX_ACTIVE_INVITES, 409, "有效邀请数量已达上限，请先撤销未使用的邀请");
+      const record = {
+        id: randomUUID(),
+        tokenHash,
+        role,
+        boxPreset,
+        note: note.trim(),
+        createdBy,
+        createdAt: new Date(nowMs).toISOString(),
+        expiresAt: nowMs + hours * 60 * 60_000,
+        usedAt: null,
+        usedByUserId: null,
+      };
+      state.invites.push(record);
+      created = publicInvite(record);
+    });
+    return { invite: created, token: rawToken };
+  }
+
+  listInvites() {
+    return (this.store.value.invites ?? [])
+      .filter(Boolean)
+      .map(publicInvite)
+      .sort((a, b) => Date.parse(b.createdAt ?? 0) - Date.parse(a.createdAt ?? 0));
+  }
+
+  async revokeInvite(id) {
+    check(typeof id === "string" && /^[a-f0-9-]{36}$/i.test(id), 400, "邀请 ID 无效");
+    await this.store.mutate((state) => {
+      state.invites ??= [];
+      const idx = state.invites.findIndex((item) => item && item.id === id);
+      check(idx >= 0, 404, "邀请不存在");
+      state.invites.splice(idx, 1);
+    });
+    return { ok: true };
+  }
+
+  inspectInvite(rawToken) {
+    check(typeof rawToken === "string" && /^[A-Za-z0-9_-]{32,256}$/.test(rawToken), 404, "邀请链接无效或已过期");
+    const tokenHash = hash(rawToken);
+    const invite = (this.store.value.invites ?? []).find((item) => item && item.tokenHash === tokenHash);
+    check(invite, 404, "邀请链接无效或已过期");
+    check(!invite.usedAt, 410, "该邀请链接已被使用");
+    check(invite.expiresAt > Date.now(), 410, "该邀请链接已过期");
+    return publicInvite(invite);
+  }
+
+  async acceptInvite(rawToken, { username, displayName = "", password } = {}) {
+    check(typeof rawToken === "string" && /^[A-Za-z0-9_-]{32,256}$/.test(rawToken), 404, "邀请链接无效或已过期");
+    const cleanUsername = validateUsername(username);
+    const cleanDisplayName = validDisplayName(displayName, cleanUsername);
+    const pwHash = await passwordHash(password);
+    const tokenHash = hash(rawToken);
+    let created = null;
+    let boxPreset = "standard";
+    await this.store.mutate((state) => {
+      state.invites ??= [];
+      state.users ??= [];
+      const invite = state.invites.find((item) => item && item.tokenHash === tokenHash);
+      check(invite, 404, "邀请链接无效或已过期");
+      check(!invite.usedAt, 410, "该邀请链接已被使用");
+      check(invite.expiresAt > Date.now(), 410, "该邀请链接已过期");
+      const exists = state.users.some(
+        (u) => u && u.username.toLowerCase() === cleanUsername.toLowerCase(),
+      );
+      check(!exists, 409, "用户名已存在");
+      const now = new Date().toISOString();
+      const record = {
+        id: `u_${randomBytes(8).toString("hex")}`,
+        tenantId: DEFAULT_TENANT_ID,
+        username: cleanUsername,
+        displayName: cleanDisplayName,
+        role: invite.role === "admin" ? "admin" : "member",
+        disabled: false,
+        isPrimary: false,
+        passwordHash: pwHash,
+        createdAt: now,
+        updatedAt: now,
+      };
+      state.users.push(record);
+      invite.usedAt = now;
+      invite.usedByUserId = record.id;
+      boxPreset = invite.boxPreset === "high" ? "high" : "standard";
+      created = publicUser(record);
+    });
+    return { user: created, boxPreset };
   }
 
   async deleteUser(id, { actorId = null } = {}) {

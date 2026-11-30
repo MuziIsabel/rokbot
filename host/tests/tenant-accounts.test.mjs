@@ -474,3 +474,72 @@ test("self-service password change requires the old password, works over device 
   });
   assert.ok(adminNext.token);
 });
+
+test("invite links let admins invite new users via a public landing page and enforce single-use and revocation", { skip }, async (t) => {
+  const { server, origin, adminCookie, consoleReq } = await boot(t);
+
+  // Admin creates an invite link for a member with high box quota.
+  const created = await consoleReq(adminCookie, "POST", "/admin/api/invites", {
+    role: "member",
+    boxPreset: "high",
+    expiresHours: 24,
+    note: "Engineering",
+  });
+  assert.equal(created.status, 201);
+  assert.ok(created.json.token);
+  assert.equal(created.json.url, `${origin}/invite/${created.json.token}`);
+  assert.equal(created.json.invite.status, "active");
+
+  // Invite list never exposes raw token or hash.
+  const listRes = await consoleReq(adminCookie, "GET", "/admin/api/invites");
+  assert.equal(listRes.status, 200);
+  assert.equal(listRes.json.invites.length, 1);
+  assert.equal("tokenHash" in listRes.json.invites[0], false);
+  assert.equal("token" in listRes.json.invites[0], false);
+
+  // Public landing page returns HTML without admin auth.
+  const pageRes = await fetch(`${origin}/invite/${created.json.token}`);
+  assert.equal(pageRes.status, 200);
+  assert.match(await pageRes.text(), /invite-form/);
+
+  // Public inspect endpoint returns invite metadata.
+  const inspectRes = await fetch(`${origin}/api/public/invites/${created.json.token}`);
+  assert.equal(inspectRes.status, 200);
+  const info = await inspectRes.json();
+  assert.equal(info.role, "member");
+  assert.equal(info.boxPreset, "high");
+  assert.equal(info.note, "Engineering");
+
+  // Accepting the invite creates the user, workspace, and box quota, and allows immediate login.
+  const acceptRes = await fetch(`${origin}/api/public/invites/${created.json.token}/accept`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: "diana", displayName: "Diana", password: "diana-password-123" }),
+  });
+  assert.equal(acceptRes.status, 201);
+  const accepted = await acceptRes.json();
+  assert.equal(accepted.user.username, "diana");
+  assert.equal(accepted.user.role, "member");
+  assert.equal(accepted.user.box.quota.cpus, 4);
+  assert.equal(accepted.user.box.quota.memoryMb, 8192);
+
+  const dianaPaired = await server.auth.pair({
+    username: "diana", password: "diana-password-123", deviceName: "Diana Mac", platform: "desktop",
+  });
+  assert.ok(dianaPaired.token);
+
+  // Single-use: inspecting or accepting again fails with 410.
+  const reuseRes = await fetch(`${origin}/api/public/invites/${created.json.token}/accept`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: "diana2", password: "diana2-password-123" }),
+  });
+  assert.equal(reuseRes.status, 410);
+
+  // Revoking an unused invite invalidates it immediately.
+  const second = await consoleReq(adminCookie, "POST", "/admin/api/invites", { role: "member" });
+  assert.equal(second.status, 201);
+  const revoked = await consoleReq(adminCookie, "DELETE", `/admin/api/invites/${second.json.invite.id}`);
+  assert.equal(revoked.status, 200);
+  assert.equal((await fetch(`${origin}/api/public/invites/${second.json.token}`)).status, 404);
+});

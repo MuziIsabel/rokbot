@@ -816,6 +816,36 @@ export async function createSelfHostServer(options = {}) {
     const isAdmin = actor.role === "admin";
     const userId = actor.userId;
 
+    if (path === "/admin/api/invites") {
+      requireAdmin(actor);
+      if (method === "GET") {
+        return sendJson(response, 200, { invites: auth.listInvites() });
+      }
+      if (method === "POST") {
+        const body = await jsonBody(request, 8192, { allowEmpty: true });
+        const { invite, token } = await auth.createInvite({
+          role: body?.role ?? "member",
+          expiresHours: body?.expiresHours ?? 72,
+          boxPreset: body?.boxPreset ?? "standard",
+          note: typeof body?.note === "string" ? body.note : "",
+          createdBy: userId,
+        });
+        return sendJson(response, 201, {
+          invite,
+          token,
+          url: `${origin}/invite/${token}`,
+        });
+      }
+      throw new HttpError(405, "Method not allowed");
+    }
+    const inviteItemMatch = /^\/admin\/api\/invites\/([a-f0-9-]{36})$/i.exec(path);
+    if (inviteItemMatch) {
+      requireAdmin(actor);
+      if (method === "DELETE") {
+        return sendJson(response, 200, await auth.revokeInvite(inviteItemMatch[1]));
+      }
+      throw new HttpError(405, "Method not allowed");
+    }
     if (path === "/admin/api/users") {
       requireAdmin(actor);
       if (method === "GET") {
@@ -1460,6 +1490,46 @@ export async function createSelfHostServer(options = {}) {
         ok: true,
         initialized: auth.initialized,
       });
+    const publicInvitePage = /^\/invite\/([A-Za-z0-9_-]{32,256})\/?$/.exec(path);
+    if (publicInvitePage && ["GET", "HEAD"].includes(request.method)) {
+      return sendPage(response, "invite.html", request.method);
+    }
+    const publicInviteApi = /^\/api\/public\/invites\/([A-Za-z0-9_-]{32,256})(?:\/(accept))?$/.exec(path);
+    if (publicInviteApi) {
+      const inviteToken = publicInviteApi[1];
+      const action = publicInviteApi[2] || "";
+      if (!action && request.method === "GET") {
+        limiter.check(`invite-inspect:${request.socket.remoteAddress}`, 30);
+        const invite = auth.inspectInvite(inviteToken);
+        return sendJson(response, 200, {
+          ok: true,
+          hostName: profile.current().hostName,
+          role: invite.role,
+          boxPreset: invite.boxPreset,
+          expiresAt: invite.expiresAt,
+          note: invite.note,
+          webLoginUrl: `${peerOrigin(origin, true)}/web/login`,
+        });
+      }
+      if (action === "accept" && request.method === "POST") {
+        limiter.check(`invite-accept:${request.socket.remoteAddress}`, 10);
+        const body = await jsonBody(request, 8192);
+        const { user: created, boxPreset } = await auth.acceptInvite(inviteToken, body);
+        try {
+          await tenants.ensureUserWorkspace(created.id, created.tenantId);
+          await tenants.setBoxConfigForUser(created.id, { preset: boxPreset });
+        } catch (error) {
+          await auth.deleteUser(created.id).catch(() => {});
+          throw error;
+        }
+        return sendJson(response, 201, {
+          ok: true,
+          user: { ...created, box: tenantBoxes.statusForUser(created.id) },
+          webLoginUrl: `${peerOrigin(origin, true)}/web/login`,
+        });
+      }
+      throw new HttpError(405, "Method not allowed");
+    }
     if (request.method === "POST" && path === "/connect/pair") {
       return handleConnectPair({
         request,

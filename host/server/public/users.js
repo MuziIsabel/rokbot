@@ -7,10 +7,23 @@ export function createUsersPage({ api, toast, busy, refresh }) {
   panel.innerHTML = html(`<section id="users-section" class="section" hidden>
       <div class="section-head">
         <h2 class="section-title">用户与权限</h2>
-        <div class="section-actions"><button id="user-add-btn" class="btn btn-primary btn-sm" type="button">添加用户</button></div>
+        <div class="section-actions"><button id="user-invite-btn" class="btn btn-sm" type="button">生成邀请链接</button><button id="user-add-btn" class="btn btn-primary btn-sm" type="button">添加用户</button></div>
       </div>
-      <p class="hint">管理员可管理所有后台配置与用户；普通用户拥有独立的 Bot 与记忆空间，跟随上级后台配置且不能登录本后台，请在这里为其生成配对码，或让其用账号密码登录网页版。</p>
+      <p class="hint">管理员可管理所有后台配置与用户；普通用户拥有独立的 Bot 与记忆空间，跟随上级后台配置且不能登录本后台，可使用邀请链接自助建号，或直接用账号密码在客户端与网页版登录。</p>
       <div id="user-list" class="card"></div>
+    </section>
+    <section id="user-invite-panel" class="section" hidden>
+      <div class="section-head"><h2 class="section-title">邀请链接</h2></div>
+      <div class="card">
+        <div class="row">
+          <span class="row-copy"><span id="user-invite-url" class="pairing-value" data-private></span><span id="user-invite-meta" class="row-hint"></span></span>
+          <button id="user-invite-copy" class="btn" type="button">复制链接</button>
+        </div>
+      </div>
+    </section>
+    <section id="user-invites-section" class="section" hidden>
+      <div class="section-head"><h2 class="section-title">有效邀请列表</h2></div>
+      <div id="user-invite-list" class="card"></div>
     </section>
     <section id="user-pairing-panel" class="section" hidden>
       <div class="section-head"><h2 class="section-title">用户专属配对码</h2></div>
@@ -48,6 +61,16 @@ export function createUsersPage({ api, toast, busy, refresh }) {
         <button type="submit" class="btn btn-primary">保存配额</button>
       </div>
     </form></dialog>
+    <dialog id="user-invite-dialog" class="dialog"><form id="user-invite-form">
+      <div class="dialog-head"><h2>生成邀请链接</h2><button type="button" data-close class="icon-btn" aria-label="关闭">${icon('close')}</button></div>
+      <div class="dialog-body">
+        <label class="field">角色权限<select name="role"><option value="member">普通用户（跟随上级配置）</option><option value="admin">管理员</option></select></label>
+        <label class="field">执行容器配额（按需拉起）<select name="boxPreset"><option value="standard">2核 4G（默认）</option><option value="high">4核 8G</option></select></label>
+        <label class="field">有效期（小时）<input name="expiresHours" type="number" min="1" max="720" value="72" required /></label>
+        <label class="field">备注（可选）<input name="note" maxlength="120" autocomplete="off" placeholder="例如 研发部新成员" /></label>
+      </div>
+      <div class="dialog-foot"><button type="button" class="btn" data-close>取消</button><button type="submit" class="btn btn-primary">生成链接</button></div>
+    </form></dialog>
     <dialog id="user-password-dialog" class="dialog"><form id="user-password-form">
       <div class="dialog-head"><h2 id="user-password-title">重置密码</h2><button type="button" data-close class="icon-btn" aria-label="关闭">${icon('close')}</button></div>
       <div class="dialog-body">
@@ -57,14 +80,26 @@ export function createUsersPage({ api, toast, busy, refresh }) {
     </form></dialog>`);
 
   const section = $('#users-section'), list = $('#user-list');
+  const invitesSection = $('#user-invites-section'), inviteList = $('#user-invite-list');
   const createDialog = dialog($('#user-create-dialog')), createForm = $('#user-create-form');
+  const inviteDialog = dialog($('#user-invite-dialog')), inviteForm = $('#user-invite-form');
   const boxDialog = dialog($('#user-box-dialog')), boxForm = $('#user-box-form'), boxStopBtn = $('#user-box-stop-btn');
   const passwordDialog = dialog($('#user-password-dialog')), passwordForm = $('#user-password-form');
-  let users = [], currentUser = null, loaded = false, editingUser = null, hostBoxImage = '';
+  let users = [], invites = [], currentUser = null, loaded = false, editingUser = null, hostBoxImage = '';
 
   $('#user-add-btn').onclick = () => {
     createForm.reset();
     createDialog.showModal();
+  };
+
+  $('#user-invite-btn').onclick = () => {
+    inviteForm.reset();
+    inviteDialog.showModal();
+  };
+
+  $('#user-invite-copy').onclick = () => {
+    const url = $('#user-invite-url').textContent;
+    if (url) copyText(url).then(() => toast(t('邀请链接已复制'))).catch(() => toast(t('浏览器未允许复制，请选择文字后复制'), true));
   };
 
   $('#user-pairing-copy').onclick = () => {
@@ -88,6 +123,29 @@ export function createUsersPage({ api, toast, busy, refresh }) {
         });
         createDialog.close();
         toast(t('用户已创建'));
+        await load();
+      } catch (error) { toast(error.message, true); }
+    });
+  };
+
+  inviteForm.onsubmit = event => {
+    event.preventDefault();
+    busy($('[type=submit]', inviteDialog), async () => {
+      try {
+        const res = await api('/admin/api/invites', {
+          method: 'POST',
+          body: {
+            role: inviteForm.elements.role.value,
+            boxPreset: inviteForm.elements.boxPreset.value,
+            expiresHours: Number(inviteForm.elements.expiresHours.value),
+            note: inviteForm.elements.note.value.trim(),
+          },
+        });
+        inviteDialog.close();
+        $('#user-invite-url').textContent = res.url;
+        $('#user-invite-meta').textContent = t('单次有效，过期时间：{0}', new Date(res.invite.expiresAt).toLocaleString());
+        $('#user-invite-panel').hidden = false;
+        toast(t('邀请链接已生成'));
         await load();
       } catch (error) { toast(error.message, true); }
     });
@@ -257,16 +315,45 @@ export function createUsersPage({ api, toast, busy, refresh }) {
       });
     });
     list.replaceChildren(...rows);
+    const activeInvites = invites.filter(inv => inv.status === 'active');
+    invitesSection.hidden = activeInvites.length === 0;
+    if (activeInvites.length > 0) {
+      inviteList.replaceChildren(...activeInvites.map(inv => {
+        const revokeBtn = button(t('撤销'), { size: 'sm', variant: 'danger' });
+        revokeBtn.onclick = () => busy(revokeBtn, async () => {
+          try {
+            await api(`/admin/api/invites/${inv.id}`, { method: 'DELETE' });
+            toast(t('邀请已撤销'));
+            await load();
+          } catch (error) { toast(error.message, true); }
+        });
+        return item({
+          icon: 'link',
+          title: inv.note || (inv.role === 'admin' ? t('管理员邀请') : t('普通用户邀请')),
+          badges: [
+            badge(inv.role === 'admin' ? t('管理员') : t('普通用户'), inv.role === 'admin' ? 'accent' : ''),
+            badge(inv.boxPreset === 'high' ? '4核 8G' : '2核 4G'),
+          ],
+          meta: [t('有效期至 {0}', new Date(inv.expiresAt).toLocaleString())],
+          actions: [revokeBtn],
+        });
+      }));
+    }
   }
 
   async function load() {
     if (currentUser?.role !== 'admin') {
       section.hidden = true;
+      invitesSection.hidden = true;
       return;
     }
     try {
-      const res = await api('/admin/api/users');
+      const [res, invRes] = await Promise.all([
+        api('/admin/api/users'),
+        api('/admin/api/invites').catch(() => ({ invites: [] })),
+      ]);
       users = res.users ?? [];
+      invites = invRes.invites ?? [];
       hostBoxImage = res.boxImage || '';
       loaded = true;
       render();
@@ -284,15 +371,20 @@ export function createUsersPage({ api, toast, busy, refresh }) {
         if (!loaded) load();
       } else {
         section.hidden = true;
+        invitesSection.hidden = true;
         $('#user-pairing-panel').hidden = true;
+        $('#user-invite-panel').hidden = true;
       }
     },
     reset() {
       users = [];
+      invites = [];
       currentUser = null;
       loaded = false;
       section.hidden = true;
+      invitesSection.hidden = true;
       $('#user-pairing-panel').hidden = true;
+      $('#user-invite-panel').hidden = true;
     },
   };
 }
