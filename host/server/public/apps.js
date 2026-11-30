@@ -10,14 +10,29 @@ export function createApps(context) {
   const { api, toast, act } = context;
   $('[data-panel=apps]').innerHTML = html(`<header class="page-header"><h1>应用</h1><div class="page-actions"><button id="refresh-connectors" class="icon-btn" type="button" aria-label="刷新">${icon('refresh')}</button><button id="app-import" class="btn" type="button">导入</button><button id="add-connector" class="btn btn-primary" type="button">添加应用</button></div></header>
     <section class="section"><p id="connectors-error" class="error" role="alert" hidden></p><div id="connector-list" class="card"></div></section>
+    <section id="preset-connectors-section" class="section">
+      <div class="section-head"><h2 class="section-title">开源 MCP 预置</h2><p class="section-hint">本地运行的常用开源 MCP 预置，默认全部关闭；开启前会提示可访问范围。</p></div>
+      <div id="preset-connector-list" class="card"></div>
+    </section>
     <dialog id="connector-dialog" class="dialog wide"></dialog>
     <dialog id="connector-authorize-dialog" class="dialog"><form id="connector-authorize-form">
       <div class="dialog-head"><h2 id="connector-authorize-title">授权应用</h2><button class="icon-btn" type="button" data-close aria-label="关闭">${icon('close')}</button></div>
       <div class="dialog-body"><label class="field">访问凭证<input id="connector-secret" type="password" required autocomplete="new-password" data-private /></label><p id="connector-authorize-error" class="error" role="alert" hidden></p></div>
       <div class="dialog-foot"><button type="button" class="btn" data-close>取消</button><button type="submit" class="btn btn-primary">保存授权</button></div>
+    </form></dialog>
+    <dialog id="preset-enable-dialog" class="dialog"><form id="preset-enable-form">
+      <div class="dialog-head"><h2 id="preset-enable-title">启用 MCP 预置</h2><button class="icon-btn" type="button" data-close aria-label="关闭">${icon('close')}</button></div>
+      <div class="dialog-body">
+        <p id="preset-enable-warning" class="error" role="alert" hidden></p>
+        <p id="preset-enable-notice" class="hint"></p>
+        <div id="preset-enable-fields"></div>
+        <p id="preset-enable-error" class="error" role="alert" hidden></p>
+      </div>
+      <div class="dialog-foot"><button type="button" class="btn" data-close>取消</button><button type="submit" class="btn btn-primary">确认并启用</button></div>
     </form></dialog>`);
-  let redirectUri = '', pending = false, authorizing = null;
+  let redirectUri = '', pending = false, authorizing = null, enablingPreset = null;
   const authorizeDialog = dialog($('#connector-authorize-dialog'));
+  const presetDialog = dialog($('#preset-enable-dialog'));
   const editor = createConnectorForm({ ...context, onSave: load, getRedirectUri: () => redirectUri });
   const packages = createAppPackage({ ...context, onSave: load });
 
@@ -103,6 +118,67 @@ export function createApps(context) {
     for (const section of [capabilityList('工具（{0}）', app.tools), capabilityList('附带技能（{0}）', app.skills)]) if (section) content.append(section);
     return element;
   }
+  function openPresetDialog(preset) {
+    enablingPreset = preset;
+    $('#preset-enable-title').textContent = t('启用 {0}', appCopy(preset.name));
+    const warning = $('#preset-enable-warning');
+    if (preset.riskLevel === 'network') {
+      warning.textContent = t('外联网络警告：启用后执行环境将可向外部公开网页发起 HTTP(S) GET 请求（已启用 SSRF 内网拦截、最多 3 次重定向、512 KiB / 15s 上限）。');
+      warning.hidden = false;
+    } else {
+      warning.textContent = '';
+      warning.hidden = true;
+    }
+    $('#preset-enable-notice').textContent = appCopy(preset.accessNotice || preset.accessScope);
+    $('#preset-enable-error').hidden = true;
+    const fields = $('#preset-enable-fields');
+    fields.replaceChildren();
+    for (const field of preset.configuration ?? []) {
+      const label = node('label', 'field', appCopy(field.name));
+      const input = document.createElement('input');
+      input.name = field.key;
+      input.type = field.secret ? 'password' : 'text';
+      input.autocomplete = 'off';
+      input.required = Boolean(field.required);
+      input.value = preset.values?.[field.key] ?? preset.defaults?.[field.key] ?? '';
+      label.append(input);
+      fields.append(label);
+    }
+    presetDialog.showModal();
+  }
+  function presetRow(preset) {
+    const name = appCopy(preset.name);
+    const badges = [
+      badge(t(preset.enabled ? '已启用' : '默认关闭'), preset.enabled ? 'success' : ''),
+      badge(t(preset.riskLevel === 'network' ? '需网络只读' : '纯本地'), preset.riskLevel === 'network' ? 'warn' : ''),
+    ];
+    const controls = [];
+    if (preset.enabled) {
+      controls.push(button(t('重新配置'), { size: 'sm', onClick: () => openPresetDialog(preset) }));
+      controls.push(button(t('停用'), {
+        size: 'sm',
+        onClick: event => act(event.currentTarget, async () => {
+          await api(`/admin/api/apps/presets/${encodeURIComponent(preset.id)}/disable`, { method: 'POST', body: {} });
+          toast(t('已停用预置连接器'));
+          await load();
+        }),
+      }));
+    } else {
+      controls.push(button(t('启用预置'), { variant: 'primary', size: 'sm', onClick: () => openPresetDialog(preset) }));
+    }
+    const meta = [preset.upstream, t('{0} 个工具', preset.toolNames?.length ?? 0), appCopy(preset.accessScope)].filter(Boolean);
+    const element = item({
+      icon: 'plug',
+      title: name,
+      badges,
+      description: appCopy(preset.description),
+      meta: [meta.join(' · ')],
+      actions: controls,
+    });
+    element.classList.add('connector-row');
+    element.dataset.presetId = preset.id;
+    return element;
+  }
   async function load() {
     if (pending) return;
     pending = true;
@@ -110,6 +186,9 @@ export function createApps(context) {
       const result = await api('/admin/api/apps'); redirectUri = result.redirectUri || '';
       $('#connectors-error').hidden = true;
       $('#connector-list').replaceChildren(...(result.apps.length ? result.apps.map(row) : [empty(t('还没有添加应用'))]));
+      const presets = Array.isArray(result.presets) ? result.presets : [];
+      $('#preset-connectors-section').hidden = presets.length === 0;
+      $('#preset-connector-list').replaceChildren(...presets.map(presetRow));
     } catch (error) { errorText('#connectors-error', error); }
     finally { pending = false; }
   }
@@ -117,6 +196,7 @@ export function createApps(context) {
   $('#add-connector').addEventListener('click', () => editor.open());
   $('#refresh-connectors').addEventListener('click', event => act(event.currentTarget, load));
   authorizeDialog.addEventListener('close', () => { $('#connector-secret').value = ''; authorizing = null; });
+  presetDialog.addEventListener('close', () => { enablingPreset = null; $('#preset-enable-fields').replaceChildren(); });
   $('#connector-authorize-form').addEventListener('submit', event => {
     event.preventDefault(); act(event.submitter, async () => {
       try {
@@ -125,5 +205,24 @@ export function createApps(context) {
       } catch (error) { errorText('#connector-authorize-error', error); }
     });
   });
-  return { load, reset() { redirectUri = ''; authorizing = null; editor.reset(); packages.reset(); authorizeDialog.close(); $('#connector-list').replaceChildren(); } };
+  $('#preset-enable-form').addEventListener('submit', event => {
+    event.preventDefault();
+    if (!enablingPreset) return;
+    act(event.submitter, async () => {
+      try {
+        const config = Object.fromEntries((enablingPreset.configuration ?? []).map(field => [
+          field.key,
+          event.target.elements[field.key]?.value ?? '',
+        ]));
+        await api(`/admin/api/apps/presets/${encodeURIComponent(enablingPreset.id)}/enable`, {
+          method: 'POST',
+          body: { config },
+        });
+        presetDialog.close();
+        toast(t('已启用 MCP 预置'));
+        await load();
+      } catch (error) { errorText('#preset-enable-error', error); }
+    });
+  });
+  return { load, reset() { redirectUri = ''; authorizing = null; enablingPreset = null; editor.reset(); packages.reset(); authorizeDialog.close(); presetDialog.close(); $('#connector-list').replaceChildren(); $('#preset-connector-list').replaceChildren(); } };
 }

@@ -20,7 +20,8 @@ for f in p['files']:
  if dest.is_symlink(): raise ValueError('application file is a symlink')
  dest.write_bytes(base64.b64decode(f['data']));os.chmod(dest,0o600)
 link=Path(p['directory'])/'node_modules'
-if not link.exists() and not link.is_symlink(): link.symlink_to(Path(p['sdk'])/'node_modules')
+sdk_modules=Path(p['sdk'])/'node_modules'
+if sdk_modules.exists() and not link.exists() and not link.is_symlink(): link.symlink_to(sdk_modules)
 `;
 
 /** Installed applications run through the existing Box MCP registry. */
@@ -58,7 +59,8 @@ export function createBoxApplications({ box, library, exec, updateRegistry }) {
     await box.uploadFile(library.createContext(), undefined, staging, Buffer.from(payload));
     try { await shell(`python3 -c ${quote(prepare.replace("base64.b64decode(sys.argv[1])", "base64.b64decode(Path(sys.argv[1]).read_bytes())"))} ${quote(staging)}`); }
     finally { await shell(`rm -f ${quote(staging)}`).catch(() => {}); }
-    if (!sdkReady) {
+    const hasDependencies = Object.keys(pkg.dependencies ?? {}).length > 0;
+    if (hasDependencies && !sdkReady) {
       const packages = Object.entries(runnerDependencies).map(([name, version]) => quote(`${name}@${version}`)).join(' ');
       await shell(`test -f ${quote(`${sdk}/node_modules/@modelcontextprotocol/sdk/package.json`)} || npm install --prefix ${quote(sdk)} --ignore-scripts --no-audit --no-fund --save-exact ${packages}`);
       sdkReady = true;
