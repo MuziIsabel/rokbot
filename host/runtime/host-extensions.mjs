@@ -215,10 +215,12 @@ export function createExtensionStarter(library, modelConfig) {
     'auto-review': context => {
       // Auto-approve rules (#85): stored in auto-approve-rules.json in the Host data directory,
       // default mode 'off' — no rule approves anything until the operator turns it on.
-      const dataDir = context.deps?.dataDir ?? extensionDir;
+      const dataDir = context.deps?.dataDir
+        ?? process.env.ROKBOT_DATA_DIR ?? process.env.GROKBOT_DATA_DIR ?? process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR ?? '/research/state';
+      const log = message => context.host?.log?.(message);
       const autoApprove = createAutoApproveGate({
-        store: createAutoApproveStore({ dataDir, log: message => host.log(message) }),
-        log: message => host.log(message),
+        store: createAutoApproveStore({ dataDir, log }),
+        log,
       });
       return startLocalAutoReview(context, library, modelConfig, {
         auth: apis.get('auth'),
