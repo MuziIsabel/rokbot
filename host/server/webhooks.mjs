@@ -56,6 +56,18 @@ export class Webhooks {
       state.hooks = state.hooks.filter(hook => hook.id !== id); this.cancelQueued(state, id); return { ok: true };
     });
   }
+  async removeAgents(agentIds) {
+    const doomed = new Set((agentIds ?? []).filter(id => typeof id === 'string' && id));
+    if (!doomed.size) return 0;
+    return this.store.mutate(state => {
+      const doomedHookIds = new Set(state.hooks.filter(hook => doomed.has(hook.agentId)).map(hook => hook.id));
+      if (!doomedHookIds.size) return 0;
+      state.hooks = state.hooks.filter(hook => !doomedHookIds.has(hook.id));
+      for (const id of doomedHookIds) this.cancelQueued(state, id);
+      state.events = state.events.filter(event => !doomedHookIds.has(event.hookId));
+      return doomedHookIds.size;
+    });
+  }
   async rotate(id) {
     return this.store.mutate(state => {
       const hook = state.hooks.find(hook => hook.id === id); check(hook, 404, 'Webhook not found');

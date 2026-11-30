@@ -211,7 +211,11 @@ export function createDevices(context) {
     },
     reset() {
       devices = []; agents = []; pairingKey = ''; pairingId = ''; pairingExpires = 0;
-      $('#pairing-panel').hidden = true; push.reset();
+      $('#pairing-panel').hidden = true;
+      $('#device-list')?.replaceChildren();
+      $('#notification-list')?.replaceChildren();
+      $('#device-badge').textContent = t('{0} 台', 0);
+      push.reset();
     },
   };
 }

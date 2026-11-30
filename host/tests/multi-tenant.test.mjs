@@ -19,6 +19,17 @@ import {
   safeTenantSubpath,
 } from "../server/tenants.mjs";
 import { createLocalUserMemoryStore } from "../runtime/local-state-tools.mjs";
+import { removeAgentsFromSearchIndex } from "../runtime/content-search.mjs";
+import { modules as adminModules } from "../server/public/admin-routes.js";
+import {
+  ADMIN_ONLY_PAGES,
+  ADMIN_ONLY_TABS,
+  INHERITED_READONLY_PANELS,
+  INHERITED_READONLY_SCOPES,
+  INHERITED_READONLY_TABS,
+  PER_USER_OR_SYSTEM_PANELS,
+  applyReadonlyLocks,
+} from "../server/public/role-locks.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HAS_SERVER_DEPS = existsSync(join(HERE, "../server/node_modules/ws"));
@@ -636,4 +647,501 @@ test("HTTP server enforces multi-tenant isolation, read-only host config inherit
     })).status,
     403,
   );
+});
+
+test("Read-only inheritance covers every Host-level admin panel and disables buttons, switches, and inputs", async () => {
+  const registeredIds = new Set(Object.keys(adminModules));
+  const classifiedIds = new Set([...INHERITED_READONLY_PANELS, ...PER_USER_OR_SYSTEM_PANELS]);
+  assert.deepEqual(classifiedIds, registeredIds, "Every admin module must be explicitly classified");
+
+  for (const requiredPanel of [
+    "model", "speech", "media", "web-services", "harness", "skills", "prompts", "webhooks",
+    "apps", "network", "execution", "federation", "updates", "web-client", "sharing", "migrate",
+  ]) {
+    assert.ok(INHERITED_READONLY_PANELS.has(requiredPanel), `Missing inherited readonly panel: ${requiredPanel}`);
+  }
+  assert.ok(INHERITED_READONLY_TABS.has("devices/notify"));
+  assert.ok(INHERITED_READONLY_SCOPES.devices.includes("section.section:has(#notification-frequency)"));
+  assert.ok(INHERITED_READONLY_SCOPES.devices.includes("#push-form"));
+  assert.ok(ADMIN_ONLY_PAGES.has("clients"));
+  assert.ok(ADMIN_ONLY_TABS.has("bots/apps"));
+
+  // Minimal DOM Element mock to verify applyReadonlyLocks disables buttons, switches, and inputs across panels.
+  class FakeEl {
+    constructor(tag, { id = "", type = "", role = "", attrs = {}, children = [] } = {}) {
+      this.tagName = tag.toUpperCase();
+      this.id = id;
+      this.type = type;
+      this.role = role;
+      this.disabled = false;
+      this.readOnly = false;
+      this.tabIndex = 0;
+      this.dataset = {};
+      this.attrs = new Map(Object.entries(attrs));
+      if (id) this.attrs.set("id", id);
+      if (type) this.attrs.set("type", type);
+      if (role) this.attrs.set("role", role);
+      this.children = children;
+    }
+    hasAttribute(name) { return this.attrs.has(name); }
+    getAttribute(name) { return this.attrs.get(name) ?? null; }
+    setAttribute(name, val) { this.attrs.set(name, String(val)); }
+    removeAttribute(name) { this.attrs.delete(name); }
+    matches(selector) {
+      for (const raw of selector.split(",").map((s) => s.trim()).filter(Boolean)) {
+        if (raw === "[data-inherited-readonly=\"1\"]" && this.getAttribute("data-inherited-readonly") === "1") return true;
+        if (raw === "[data-inherited-readonly-scope=\"1\"]" && this.getAttribute("data-inherited-readonly-scope") === "1") return true;
+        if (raw === "[data-close]" && this.hasAttribute("data-close")) return true;
+        if (raw.startsWith("#") && this.id === raw.slice(1)) return true;
+        if (raw === this.tagName.toLowerCase()) return true;
+        const panelMatch = /^\[data-panel="([^"]+)"\]$/.exec(raw);
+        if (panelMatch && this.attrs.get("data-panel") === panelMatch[1]) return true;
+        if (raw === "section.section:has(#notification-frequency)" && this.tagName === "SECTION" && this.attrs.get("class")?.includes("section") && Boolean(this.querySelector("#notification-frequency"))) return true;
+        if (raw === "#profile-form [name=\"hostName\"]" && this.attrs.get("name") === "hostName") return true;
+      }
+      return false;
+    }
+    querySelectorAll(selector) {
+      const hits = [];
+      const visit = (node) => {
+        for (const child of node.children) {
+          if (child.matches(selector)) hits.push(child);
+          visit(child);
+        }
+      };
+      visit(this);
+      return hits;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+  }
+
+  const controls = [];
+  const makeCtrl = (tag, opts = {}) => {
+    const el = new FakeEl(tag, opts);
+    controls.push(el);
+    return el;
+  };
+  const panelNodes = [...INHERITED_READONLY_PANELS].map((id) => new FakeEl("section", {
+    attrs: { "data-panel": id },
+    children: [
+      makeCtrl("button", { id: `${id}-btn`, type: "button" }),
+      makeCtrl("button", { id: `${id}-submit`, type: "submit" }),
+      makeCtrl("input", { id: `${id}-switch`, type: "checkbox", role: "switch" }),
+      makeCtrl("input", { id: `${id}-input`, type: "text" }),
+      makeCtrl("textarea", { id: `${id}-textarea` }),
+      makeCtrl("sand-select", { id: `${id}-select` }),
+    ],
+  }));
+  // Allowed read-only navigation controls inside prompts & webhooks must stay enabled.
+  const promptSelect = new FakeEl("sand-select", { id: "prompt-select" });
+  const promptRefresh = new FakeEl("button", { id: "prompt-refresh", type: "button" });
+  panelNodes.find((p) => p.getAttribute("data-panel") === "prompts").children.push(promptSelect, promptRefresh);
+
+  const devicesNotifyFreq = makeCtrl("sand-select", { id: "notification-frequency" });
+  const devicesPushSwitch = makeCtrl("input", { id: "push-enabled", type: "checkbox", role: "switch" });
+  const devicesPushInput = makeCtrl("input", { id: "push-topic", type: "text" });
+  const devicesPushSave = makeCtrl("button", { id: "push-save", type: "submit" });
+  const devicesUserBtn = new FakeEl("button", { id: "create-key", type: "button" });
+  const devicesPanel = new FakeEl("section", {
+    attrs: { "data-panel": "devices", class: "module" },
+    children: [
+      new FakeEl("section", { attrs: { class: "section" }, children: [devicesNotifyFreq] }),
+      new FakeEl("form", { id: "push-form", children: [devicesPushSwitch, devicesPushInput, devicesPushSave] }),
+      devicesUserBtn,
+    ],
+  });
+
+  const generalHostInput = makeCtrl("input", { attrs: { name: "hostName" }, type: "text" });
+  const generalDisplayInput = new FakeEl("input", { attrs: { name: "displayName" }, type: "text" });
+  const generalPanel = new FakeEl("section", {
+    attrs: { "data-panel": "general" },
+    children: [new FakeEl("form", { id: "profile-form", children: [generalHostInput, generalDisplayInput] })],
+  });
+
+  const root = new FakeEl("div", { id: "page-body", children: [...panelNodes, devicesPanel, generalPanel] });
+
+  applyReadonlyLocks(root, true);
+  for (const ctrl of controls) {
+    assert.equal(ctrl.disabled, true, `${ctrl.id || ctrl.getAttribute("name")} must be disabled`);
+    assert.equal(ctrl.hasAttribute("disabled"), true, `${ctrl.id} must have disabled attr`);
+    assert.equal(ctrl.getAttribute("aria-disabled"), "true");
+    assert.equal(ctrl.tabIndex, -1);
+    if (ctrl.tagName === "TEXTAREA" || (ctrl.tagName === "INPUT" && ctrl.type === "text")) {
+      assert.equal(ctrl.readOnly, true, `${ctrl.id} text input must be readOnly`);
+      assert.equal(ctrl.hasAttribute("readonly"), true);
+    }
+  }
+  assert.equal(devicesUserBtn.disabled, false, "User's own pairing button must remain enabled");
+  assert.equal(generalDisplayInput.disabled, false, "User's own displayName must remain enabled");
+  assert.equal(promptSelect.disabled, false, "Read-only prompt selector must remain enabled");
+  assert.equal(promptRefresh.disabled, false, "Read-only prompt refresh must remain enabled");
+
+  applyReadonlyLocks(root, false);
+  for (const ctrl of controls) {
+    assert.equal(ctrl.disabled, false, `${ctrl.id} must unlock for admin`);
+    assert.equal(ctrl.hasAttribute("disabled"), false);
+    assert.equal(ctrl.readOnly, false);
+  }
+});
+
+test("Cross-user 404 consistency, complete user deletion cleanup, and concurrent/switch/disable scenarios", {
+  skip: HAS_SERVER_DEPS ? false : "host/server/node_modules not installed",
+}, async (t) => {
+  const { createSelfHostServer } = await import("../server/index.mjs");
+  const { DatabaseSync } = await import("node:sqlite");
+  const dataDir = await mkdtemp(join(tmpdir(), "rokbot-tenant-polish-"));
+  const hostDataDir = join(dataDir, "host-data");
+
+  const coreAgents = new Map([
+    [AGENT_A, { id: AGENT_A, name: "Admin Bot", isRunning: false, isGroup: false }],
+  ]);
+  const coreAutomations = new Map([
+    [AGENT_A, [{ id: "auto-a", name: "Admin Auto", isEnabled: true, trigger: { type: "webhook" } }]],
+    [AGENT_B, [{ id: "auto-b", name: "Bob Auto", isEnabled: true, trigger: { type: "webhook" } }]],
+  ]);
+  const deletedByCore = [];
+  const sseClients = new Set();
+  let nextAgentId = AGENT_B;
+
+  const core = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const urlPath = (req.url || "").split("?")[0];
+    if (req.method === "GET" && urlPath === "/events") {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      res.write(": ok\n\n");
+      sseClients.add(res);
+      req.on("close", () => sseClients.delete(res));
+      return;
+    }
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+    res.writeHead(200, { "content-type": "application/json" });
+    if (urlPath === "/api/listAgents") return res.end(JSON.stringify([...coreAgents.values()]));
+    if (urlPath === "/api/createAgent") {
+      const id = nextAgentId;
+      const agent = { id, name: body.name || id, isRunning: false, isGroup: false };
+      coreAgents.set(id, agent);
+      return res.end(JSON.stringify(agent));
+    }
+    if (urlPath === "/api/deleteAgents") {
+      for (const id of body.ids ?? []) {
+        coreAgents.delete(id);
+        deletedByCore.push(id);
+      }
+      return res.end(JSON.stringify({ deletedIds: body.ids ?? [] }));
+    }
+    if (urlPath === "/api/getAgentAutomations") return res.end(JSON.stringify(coreAutomations.get(body.id) ?? []));
+    if (urlPath === "/api/getAgentTranscriptWindow") return res.end(JSON.stringify({ entries: [] }));
+    if (urlPath === "/api/searchAgents" || urlPath === "/api/searchMedia") {
+      return res.end(JSON.stringify({ matches: [], coverage: { kind: "complete" } }));
+    }
+    return res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((done) => core.listen(0, "127.0.0.1", done));
+  const coreUrl = `http://127.0.0.1:${core.address().port}`;
+
+  // Seed search-index.db before server start.
+  await mkdir(hostDataDir, { recursive: true });
+  const seedDb = new DatabaseSync(join(hostDataDir, "search-index.db"));
+  seedDb.exec(`
+    CREATE TABLE agents (agent_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL) STRICT;
+    CREATE TABLE messages (id INTEGER PRIMARY KEY, agent_id TEXT NOT NULL, entry_id TEXT NOT NULL, role TEXT NOT NULL, timestamp_ms INTEGER NOT NULL, body TEXT NOT NULL, seq INTEGER, in_main_chat INTEGER NOT NULL) STRICT;
+    CREATE TABLE media (id INTEGER PRIMARY KEY, agent_id TEXT NOT NULL, entry_id TEXT NOT NULL, file_name TEXT NOT NULL, ext TEXT NOT NULL, mime TEXT, kind TEXT NOT NULL, timestamp_ms INTEGER NOT NULL, width INTEGER, height INTEGER, seq INTEGER) STRICT;
+    CREATE TABLE server_cursors (agent_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, topped_through_seq INTEGER NOT NULL, backfilled_from_seq INTEGER NOT NULL) STRICT;
+    CREATE VIRTUAL TABLE messages_fts USING fts5(body, content='messages', content_rowid='id');
+    CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.id, old.body); END;
+    INSERT INTO agents VALUES ('${AGENT_A}', 'fp-a'), ('${AGENT_C}', 'fp-c');
+    INSERT INTO messages (id, agent_id, entry_id, role, timestamp_ms, body, seq, in_main_chat) VALUES (1, '${AGENT_A}', 'm1', 'user', 1, 'admin msg', 1, 1), (2, '${AGENT_C}', 'm2', 'user', 2, 'carol secret', 1, 1);
+    INSERT INTO messages_fts(rowid, body) VALUES (1, 'admin msg'), (2, 'carol secret');
+    INSERT INTO media (id, agent_id, entry_id, file_name, ext, mime, kind, timestamp_ms, width, height, seq) VALUES (1, '${AGENT_C}', 'med1', 'carol.png', 'png', 'image/png', 'image', 2, 1, 1, 1);
+    INSERT INTO server_cursors VALUES ('${AGENT_C}', 1, 1, 1);
+  `);
+  seedDb.close();
+
+  await mkdir(join(dataDir, "canvases", CANVAS_A), { recursive: true });
+  await writeFile(join(dataDir, "canvases", CANVAS_A, "meta.json"), JSON.stringify({
+    id: CANVAS_A, agentId: AGENT_A, title: "A", visibility: "private", token: "T".repeat(43), updatedAtMs: Date.now(), version: 1,
+  }));
+  await mkdir(join(dataDir, "canvases", CANVAS_B), { recursive: true });
+  await writeFile(join(dataDir, "canvases", CANVAS_B, "meta.json"), JSON.stringify({
+    id: CANVAS_B, agentId: AGENT_C, title: "C", visibility: "public", token: "C".repeat(43), updatedAtMs: Date.now(), version: 1,
+  }));
+  await writeFile(join(dataDir, "canvases", "tokens.json"), JSON.stringify({ ["C".repeat(43)]: CANVAS_B }));
+
+  const today = new Date().toISOString().slice(0, 10);
+  await mkdir(join(dataDir, "usage"), { recursive: true });
+  await writeFile(join(dataDir, "usage", `${today}.jsonl`), [
+    JSON.stringify({ id: "ua", at: new Date().toISOString(), model: "m", agentId: AGENT_A, input: 10, output: 5, total: 15, status: "ok" }),
+    JSON.stringify({ id: "uc", at: new Date().toISOString(), model: "m", agentId: AGENT_C, input: 20, output: 10, total: 30, status: "ok" }),
+  ].join("\n") + "\n");
+  await mkdir(join(dataDir, "routing"), { recursive: true });
+  await writeFile(join(dataDir, "routing", `${today}.jsonl`), [
+    JSON.stringify({ id: "ra", at: new Date().toISOString(), agentId: AGENT_A, reason: "default" }),
+    JSON.stringify({ id: "rc", at: new Date().toISOString(), agentId: AGENT_C, reason: "default" }),
+  ].join("\n") + "\n");
+
+  const server = await createSelfHostServer({
+    dataDir,
+    hostDataDir,
+    hostUrl: coreUrl,
+    vncUrl: coreUrl,
+    forkVncUrl: coreUrl,
+    internalToken: "t".repeat(40),
+  });
+  await server.start(0, "127.0.0.1", 0);
+  const origin = `http://127.0.0.1:${server.server.address().port}`;
+  const webOrigin = `http://127.0.0.1:${server.webServer.address().port}`;
+  t.after(async () => {
+    for (const res of sseClients) res.destroy();
+    await server.close();
+    await new Promise((done) => core.close(done));
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const cookieFrom = (res) => res.headers.get("set-cookie")?.split(";")[0] ?? "";
+  const setupRes = await fetch(`${origin}/admin/api/setup`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ setupKey: server.auth.setupKey, password: "admin-password-123" }),
+  });
+  const adminCookie = cookieFrom(setupRes);
+  await server.models.save({
+    version: 1,
+    providers: [{ id: "p1", name: "P1", apiFormat: "openai", baseUrl: "https://api.example.com/v1", apiKey: "sk-test-1234567890" }],
+    profiles: [{ id: "prof1", name: "Prof1", providerId: "p1", model: "gpt-test", efforts: ["medium"] }],
+    defaultRoute: { profileId: "prof1", effort: "medium", fallbacks: [] },
+    botRoutes: { [AGENT_A]: { profileId: "prof1", effort: "medium", fallbacks: [] }, [AGENT_C]: { profileId: "prof1", effort: "medium", fallbacks: [] } },
+  });
+
+  const createUser = async (username, password) => {
+    const r = await fetch(`${origin}/admin/api/users`, {
+      method: "POST",
+      headers: { cookie: adminCookie, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+      body: JSON.stringify({ username, displayName: username, password, role: "member" }),
+    });
+    assert.equal(r.status, 201);
+    return (await r.json()).user;
+  };
+  const bob = await createUser("bob", "bob-password-123");
+  const carol = await createUser("carol", "carol-password-123");
+
+  const pairDevice = async (userId, deviceName, clientDeviceId) => {
+    const pk = await fetch(`${origin}/admin/api/pairing-keys`, {
+      method: "POST",
+      headers: { cookie: adminCookie, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+      body: JSON.stringify({ userId }),
+    }).then((r) => r.json());
+    const res = await fetch(`${origin}/connect/pair`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pairingKey: pk.pairingKey, deviceName, platform: "desktop", ...(clientDeviceId ? { clientDeviceId } : {}) }),
+    });
+    assert.equal(res.status, 201);
+    return res.json();
+  };
+  const bobDev = await pairDevice(bob.id, "Bob Mac");
+  const carolDev = await pairDevice(carol.id, "Carol Mac");
+
+  nextAgentId = AGENT_B;
+  await fetch(`${origin}/api/createAgent`, { method: "POST", headers: { authorization: `Bearer ${bobDev.token}`, "content-type": "application/json" }, body: JSON.stringify({ name: "Bob Bot" }) });
+  nextAgentId = AGENT_C;
+  await fetch(`${origin}/api/createAgent`, { method: "POST", headers: { authorization: `Bearer ${carolDev.token}`, "content-type": "application/json" }, body: JSON.stringify({ name: "Carol Bot" }) });
+
+  // 1. 404 consistency: status + raw body + security headers identical for another user's ID vs nonexistent ID.
+  const pickHeaders = (h) => ({
+    contentType: h.get("content-type"),
+    cacheControl: h.get("cache-control"),
+    nosniff: h.get("x-content-type-options"),
+    referrer: h.get("referrer-policy"),
+    frame: h.get("x-frame-options"),
+    appErr: h.get("x-rokbot-error"),
+    appLang: h.get("x-rokbot-error-language"),
+  });
+  const rawDev = async (path, token, { method = "POST", body, headers = {} } = {}) => {
+    const res = await fetch(`${origin}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        ...headers,
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: res.status, rawBody: await res.text(), headers: pickHeaders(res.headers) };
+  };
+
+  for (const extraHeaders of [{}, { "accept-language": "en" }]) {
+    for (const [method, pathFor, bodyFor] of [
+      ["POST", () => "/api/getAgentTranscriptWindow", (id) => ({ id })],
+      ["POST", () => "/api/getRunStatus", (id) => ({ id })],
+      ["POST", () => "/api/interruptAgentRun", (id) => ({ id })],
+      ["POST", () => "/api/sendPrompt", (id) => ({ agentId: id, prompt: "hi" })],
+      ["POST", () => "/api/duplicateAgent", (id) => ({ id })],
+      ["POST", () => "/api/deleteAgents", (id) => ({ ids: [id] })],
+      ["POST", () => "/api/searchConversation", (id) => ({ agentId: id, query: "x" })],
+      ["POST", () => "/api/rerunAutomationFromCard", (id) => ({ id, automationId: "a1" })],
+      ["POST", () => "/api/runAutomationWebhook", (id) => ({ id, automationId: "a1" })],
+      ["POST", () => "/local/app-intents/UpdateGrokBotAgent", (id) => ({ id, name: "x" })],
+      ["POST", () => "/local/app-intents/SendGrokBotUserMessage", (id) => ({ agentId: id, messageId: "m1", text: "x" })],
+      ["POST", () => "/local/audio/speech", (id) => ({ text: "hi", agentId: id })],
+      ["POST", () => "/aiserver.v1.AiService/TextToSpeech", (id) => ({ text: "hi", agentId: id })],
+      ["GET", (id) => `/local/files?agentId=${id}`, () => undefined],
+      ["GET", (id) => `/local/canvases?agentId=${id}`, () => undefined],
+      ["GET", (id) => `/local/usage/report?agent=${id}`, () => undefined],
+    ]) {
+      const other = await rawDev(pathFor(AGENT_C), bobDev.token, { method, body: bodyFor(AGENT_C), headers: extraHeaders });
+      const missing = await rawDev(pathFor(AGENT_UNKNOWN), bobDev.token, { method, body: bodyFor(AGENT_UNKNOWN), headers: extraHeaders });
+      assert.equal(other.status, 404, `${method} ${pathFor("X")} should be 404`);
+      assert.equal(other.status, missing.status);
+      assert.equal(other.rawBody, missing.rawBody, `Body mismatch on ${pathFor("X")} (${JSON.stringify(extraHeaders)})`);
+      assert.deepEqual(other.headers, missing.headers, `Header mismatch on ${pathFor("X")}`);
+    }
+    const canvasOther = await rawDev(`/local/canvases/${CANVAS_A}`, bobDev.token, { method: "GET", headers: extraHeaders });
+    const canvasMissing = await rawDev(`/local/canvases/${"99999999-9999-4999-8999-999999999999"}`, bobDev.token, { method: "GET", headers: extraHeaders });
+    assert.equal(canvasOther.status, 404);
+    assert.equal(canvasOther.rawBody, canvasMissing.rawBody);
+    assert.deepEqual(canvasOther.headers, canvasMissing.headers);
+  }
+
+  // 2. Concurrent logins + same-device account switches + disable while online.
+  const [bobLogin1, carolLogin1] = await Promise.all([
+    fetch(`${origin}/admin/api/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+      body: JSON.stringify({ username: "bob", password: "bob-password-123" }),
+    }),
+    fetch(`${origin}/admin/api/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+      body: JSON.stringify({ username: "carol", password: "carol-password-123" }),
+    }),
+  ]);
+  const bobCookie1 = cookieFrom(bobLogin1);
+  const carolCookie1 = cookieFrom(carolLogin1);
+  const [bobStatus, carolStatus] = await Promise.all([
+    fetch(`${origin}/admin/api/status`, { headers: { cookie: bobCookie1 } }).then((r) => r.json()),
+    fetch(`${origin}/admin/api/status`, { headers: { cookie: carolCookie1 } }).then((r) => r.json()),
+  ]);
+  assert.equal(bobStatus.user.username, "bob");
+  assert.equal(carolStatus.user.username, "carol");
+  assert.deepEqual(bobStatus.host.agents.map((a) => a.id), [AGENT_B]);
+  assert.deepEqual(carolStatus.host.agents.map((a) => a.id), [AGENT_C]);
+
+  // Same browser switches from Bob to Carol directly via POST /admin/api/login -> old bobCookie1 must be invalidated.
+  const switchLogin = await fetch(`${origin}/admin/api/login`, {
+    method: "POST",
+    headers: { cookie: bobCookie1, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ username: "carol", password: "carol-password-123" }),
+  });
+  assert.equal(switchLogin.status, 200);
+  const switchedCarolCookie = cookieFrom(switchLogin);
+  assert.equal((await fetch(`${origin}/admin/api/status`, { headers: { cookie: bobCookie1 } })).status, 401);
+  assert.equal((await fetch(`${origin}/admin/api/status`, { headers: { cookie: switchedCarolCookie } }).then((r) => r.json())).user.username, "carol");
+
+  // Same physical device binds clientDeviceId later via PUT /local/device -> previous user's device token is revoked.
+  const slotA = await pairDevice(bob.id, "Shared Laptop");
+  assert.equal((await rawDev("/local/device", slotA.token, { method: "PUT", body: { clientDeviceId: "shared-hw-99" } })).status, 200);
+  const slotB = await pairDevice(carol.id, "Shared Laptop");
+  assert.equal((await rawDev("/local/device", slotB.token, { method: "PUT", body: { clientDeviceId: "shared-hw-99" } })).status, 200);
+  assert.equal((await rawDev("/local/status", slotA.token, { method: "GET" })).status, 401);
+  assert.equal((await rawDev("/local/status", slotB.token, { method: "GET" })).status, 200);
+
+  // Admin disables Bob while Bob is online (active SSE + console session + web ticket): everything stops immediately.
+  const bobLogin2 = await fetch(`${origin}/admin/api/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ username: "bob", password: "bob-password-123" }),
+  });
+  const bobCookie2 = cookieFrom(bobLogin2);
+  await server.webClient.install(await (async () => {
+    // No zip needed to test ticket store directly; issue ticket directly via webClient.
+    return Buffer.alloc(0);
+  })()).catch(() => {});
+  const bobTicket = server.webClient.issueTicket("Bob Web", { userId: bob.id });
+  const bobNotifController = new AbortController();
+  const bobNotifStream = await fetch(`${origin}/notifications/events`, {
+    headers: { authorization: `Bearer ${bobDev.token}` },
+    signal: bobNotifController.signal,
+  });
+  assert.equal(bobNotifStream.status, 200);
+  const streamReader = bobNotifStream.body.getReader();
+
+  const disableBob = await fetch(`${origin}/admin/api/users/${bob.id}`, {
+    method: "PATCH",
+    headers: { cookie: adminCookie, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ disabled: true }),
+  });
+  assert.equal(disableBob.status, 200);
+  assert.equal((await fetch(`${origin}/admin/api/status`, { headers: { cookie: bobCookie2 } })).status, 401);
+  assert.equal((await rawDev("/local/status", bobDev.token, { method: "GET" })).status, 401);
+  assert.throws(() => server.webClient.redeemTicket(bobTicket), (e) => e.status === 401);
+  // Active SSE stream closes promptly without hanging.
+  const readEnd = await Promise.race([
+    (async () => {
+      try {
+        while (!(await streamReader.read()).done) {}
+      } catch {
+        // Server forcibly destroys revoked device sockets (`connections.revoke`), which terminates the read stream.
+      }
+      return "closed";
+    })(),
+    new Promise((r) => setTimeout(() => r("timeout"), 1500)),
+  ]);
+  bobNotifController.abort();
+  assert.equal(readEnd, "closed", "Disabled user's SSE stream must close immediately");
+  // Other user (Carol) remains unaffected.
+  assert.equal((await rawDev("/local/status", carolDev.token, { method: "GET" })).status, 200);
+
+  // 3. Complete user deletion cleanup for Carol (owns AGENT_C, canvas, webhook, automationWebhook, notification, habits, botRoutes, usage, routing, search index).
+  await server.webhooks.save({ name: "Carol Hook", agentId: AGENT_C, prompt: "run" });
+  await server.automationWebhooks.ensureCredential({ agentId: AGENT_C, localId: "auto-c" });
+  await server.notifications.publish({ type: "completed", agentId: AGENT_C, title: "Carol Done", body: "secret" });
+  await server.suggestions.habits.record(AGENT_C, { action: "tap", text: "deploy", shown: ["deploy"] });
+  await server.suggestions.persisted.mutate((s) => { s.agents[AGENT_C] = { key: "k", aiSuggestions: ["hi"], lang: "zh", at: Date.now() }; });
+  const carolTicket = server.webClient.issueTicket("Carol Web", { userId: carol.id });
+  const carolLib = await server.library.forUser(carol.id);
+  await carolLib.upload({ agentId: AGENT_C, fileName: "c.txt", contentType: "text/plain", base64: Buffer.from("c").toString("base64") });
+
+  const delCarol = await fetch(`${origin}/admin/api/users/${carol.id}`, {
+    method: "DELETE",
+    headers: { cookie: adminCookie, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({}),
+  });
+  assert.equal(delCarol.status, 200);
+  const delJson = await delCarol.json();
+  assert.equal(delJson.deletedAgents, 1);
+
+  assert.ok(deletedByCore.includes(AGENT_C));
+  assert.equal(server.tenants.ownerOf(AGENT_C), null);
+  const ownersMirror = JSON.parse(await readFile(join(hostDataDir, "tenants", "bot-owners.json"), "utf8"));
+  assert.equal(ownersMirror.botOwners[AGENT_C], undefined);
+  assert.equal(existsSync(join(dataDir, "tenants", carol.id)), false);
+  assert.equal(existsSync(join(hostDataDir, "tenants", carol.id)), false);
+  assert.equal(existsSync(join(dataDir, "canvases", CANVAS_B)), false);
+  const tokensAfter = JSON.parse(await readFile(join(dataDir, "canvases", "tokens.json"), "utf8"));
+  assert.equal(tokensAfter["C".repeat(43)], undefined);
+  assert.equal(server.webhooks.list().some((h) => h.agentId === AGENT_C), false);
+  assert.equal(Object.values(server.automationWebhooks.store.value.credentials).some((c) => c.agentId === AGENT_C), false);
+  assert.equal(server.notifications.list().some((n) => n.agentId === AGENT_C), false);
+  assert.equal(server.suggestions.habits.state.agents[AGENT_C], undefined);
+  assert.equal(server.suggestions.persisted.value.agents[AGENT_C], undefined);
+  assert.equal((await server.models.currentOrEmpty()).routing.botRoutes[AGENT_C], undefined);
+  assert.ok((await server.models.currentOrEmpty()).routing.botRoutes[AGENT_A], "Admin botRoute must remain");
+  const usageRows = (await readFile(join(dataDir, "usage", `${today}.jsonl`), "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(usageRows.map((r) => r.agentId), [AGENT_A]);
+  const routingRows = (await readFile(join(dataDir, "routing", `${today}.jsonl`), "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(routingRows.map((r) => r.agentId), [AGENT_A]);
+  assert.equal(server.auth.devices({ userId: carol.id }).length, 0);
+  assert.throws(() => server.webClient.redeemTicket(carolTicket), (e) => e.status === 401);
+
+  const checkDb = new DatabaseSync(join(hostDataDir, "search-index.db"));
+  assert.equal(checkDb.prepare("SELECT COUNT(*) AS n FROM agents WHERE agent_id = ?").get(AGENT_C).n, 0);
+  assert.equal(checkDb.prepare("SELECT COUNT(*) AS n FROM messages WHERE agent_id = ?").get(AGENT_C).n, 0);
+  assert.equal(checkDb.prepare("SELECT COUNT(*) AS n FROM media WHERE agent_id = ?").get(AGENT_C).n, 0);
+  assert.equal(checkDb.prepare("SELECT COUNT(*) AS n FROM server_cursors WHERE agent_id = ?").get(AGENT_C).n, 0);
+  assert.equal(checkDb.prepare("SELECT COUNT(*) AS n FROM messages WHERE agent_id = ?").get(AGENT_A).n, 1, "Admin search index must remain");
+  checkDb.close();
+  // Ensure removeAgentsFromSearchIndex also cleanly no-ops when index is missing.
+  assert.deepEqual(removeAgentsFromSearchIndex(join(dataDir, "nonexistent"), [AGENT_C]), { removed: 0, skipped: false });
+  assert.equal(webOrigin.startsWith("http://127.0.0.1:"), true);
 });

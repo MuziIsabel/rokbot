@@ -91,7 +91,9 @@ export function createGeneral({ api, toast, busy }) {
     busy(save, async () => {
       try {
         if ([...name.value.trim()].length > 80) throw new Error(t('用户名最多为 80 个字符'));
-        render(await api('/admin/api/profile', { method: 'PUT', body: { displayName: name.value, avatarDataUrl, hostName: hostName.value } }));
+        const payload = { displayName: name.value, avatarDataUrl };
+        if (!hostName.disabled) payload.hostName = hostName.value;
+        render(await api('/admin/api/profile', { method: 'PUT', body: payload }));
         toast(t('用户资料已保存'));
       } catch (failure) { error.textContent = failure.message; error.hidden = false; }
     }).then(() => { save.disabled = !dirty; });

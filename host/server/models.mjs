@@ -506,6 +506,32 @@ export class Models {
     this.tail = pending.catch(() => {});
     return pending;
   }
+  removeBotRoutes(agentIds) {
+    const doomed = new Set((agentIds ?? []).filter(id => typeof id === 'string' && id));
+    if (!doomed.size) return Promise.resolve(0);
+    const pending = this.tail.then(async () => {
+      const current = await this.currentOrEmpty();
+      const routes = current?.routing?.botRoutes;
+      if (!routes || typeof routes !== 'object') return 0;
+      const nextBotRoutes = {};
+      let removed = 0;
+      for (const [aid, route] of Object.entries(routes)) {
+        if (doomed.has(aid)) removed++;
+        else nextBotRoutes[aid] = route;
+      }
+      if (!removed) return 0;
+      const nextConfig = {
+        routing: { ...current.routing, botRoutes: nextBotRoutes },
+        jevApiKey: current.jevApiKey ?? '',
+        ...(current.legacy ? { legacy: current.legacy } : {}),
+      };
+      await this.write(nextConfig);
+      this.configRevision++;
+      return removed;
+    });
+    this.tail = pending.catch(() => {});
+    return pending;
+  }
   async routeFor(input = {}, { profileId, direct = false } = {}) {
     const hasConfig = Array.isArray(input.providers) || own(input, 'defaultRoute') || input.version === 1 || own(input, 'baseUrl') || own(input, 'model') || own(input, 'apiKey');
     const current = hasConfig ? null : await this.currentOrEmpty();

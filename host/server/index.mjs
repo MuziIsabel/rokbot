@@ -7,7 +7,7 @@ import { collectHostDiagnostics, diagnosticsAdmin } from './diagnostics.mjs';
 import { taskControlMethods } from './federation-tasks.mjs';
 import http from "node:http";
 import { readdirSync } from "node:fs";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Auth, handleConnectPair, isAdminPairedDevice } from "./auth.mjs";
@@ -57,8 +57,9 @@ import { clientCompatMethods, handleClientCompatRpc } from './client-compat-api.
 import { UserProfilePhoto, PROFILE_RPC_PATHS } from './user-profile-photo.mjs';
 import { sendAppError } from './app-error.mjs';
 import { adminExtensions } from './admin-extensions.mjs';
-import { recentRouting } from '../runtime/routing-log.mjs';
-import { usageSummary, USAGE_PERIODS } from "../runtime/usage-ledger.mjs";
+import { recentRouting, removeRoutingForAgents } from '../runtime/routing-log.mjs';
+import { removeUsageForAgents, usageSummary, USAGE_PERIODS } from "../runtime/usage-ledger.mjs";
+import { removeAgentsFromSearchIndex } from '../runtime/content-search.mjs';
 import { usageExport, usageReport, UsageReportError } from "../runtime/usage-report.mjs";
 import { Profile } from "./profile.mjs";
 import { Library, validateAgentId } from "./library.mjs";
@@ -771,12 +772,14 @@ export async function createSelfHostServer(options = {}) {
     ) {
       limiter.check(`admin:${request.socket.remoteAddress}`, 5);
       const body = await jsonBody(request);
+      const previousToken = cookie(request, adminCookie);
       let token;
       if (path.endsWith("/setup")) {
         token = await auth.setup(body.setupKey, body.password);
         await tenants.ensureUserWorkspace(PRIMARY_USER_ID, tenants.defaultTenantId);
       } else {
         token = await auth.login(body.password, { username: body.username });
+        if (previousToken) await auth.logout(previousToken);
       }
       session(response, token, origin);
       return sendJson(response, 200, { ok: true });
@@ -800,16 +803,55 @@ export async function createSelfHostServer(options = {}) {
       requireAdmin(actor);
       const targetId = userItemMatch[1];
       if (method === "PATCH") {
-        const result = await auth.updateUser(targetId, await jsonBody(request));
+        const body = await jsonBody(request);
+        const result = await auth.updateUser(targetId, body);
+        if (result.user?.disabled || body?.role !== undefined) {
+          webClient.revokeUserTickets(targetId);
+        }
         await revokeUserDevices(result.revokedDeviceIds);
         return sendJson(response, 200, { user: result.user });
       }
       if (method === "DELETE") {
+        const ownedAgentIds = [...tenants.agentIdsForUser(targetId)];
         const result = await auth.deleteUser(targetId, { actorId: userId });
+        webClient.revokeUserTickets(targetId);
         await revokeUserDevices(result.revokedDeviceIds);
+        if (ownedAgentIds.length > 0) {
+          let coreDeleted = false;
+          try {
+            await internalHostClient(hostUrl, internalToken)(
+              "deleteAgents",
+              { ids: ownedAgentIds },
+              { signal: AbortSignal.timeout(10_000) },
+            );
+            coreDeleted = true;
+          } catch (error) {
+            console.warn(`[tenants] core deleteAgents failed for deleted user ${targetId}: ${error?.message ?? error}`);
+          }
+          if (!coreDeleted) {
+            for (const aid of ownedAgentIds) {
+              if (VALID_OWNER_AGENT_ID_RE.test(aid)) {
+                await rm(join(hostDataDir, "agents", aid), { recursive: true, force: true }).catch(() => {});
+              }
+            }
+          }
+          removeAgentsFromSearchIndex(hostDataDir, ownedAgentIds);
+          await canvasStore.removeAgents(ownedAgentIds);
+          await webhooks.removeAgents(ownedAgentIds);
+          await automationWebhooks.removeAgents(ownedAgentIds);
+          await notifications.removeAgents(ownedAgentIds);
+          await suggestions.removeAgents(ownedAgentIds);
+          await models.removeBotRoutes(ownedAgentIds);
+          await removeUsageForAgents(join(dataDir, "usage"), ownedAgentIds);
+          await removeRoutingForAgents(join(dataDir, "routing"), ownedAgentIds);
+          usageNamesCache = null;
+          await tenants.removeAgents(ownedAgentIds);
+        }
+        await library.removeUser(targetId);
+        await suggestionsSettings.removeUser(targetId);
         await profile.removeUser(targetId);
         await tenants.removeUserWorkspace(targetId);
-        return sendJson(response, 200, { ok: true });
+        return sendJson(response, 200, { ok: true, deletedAgents: ownedAgentIds.length });
       }
       throw new HttpError(405, "Method not allowed");
     }
@@ -1370,6 +1412,7 @@ export async function createSelfHostServer(options = {}) {
       limiter.check(`speech-synthesis:${found.id}`, 30);
       connections.track(found.id, response);
       return audioSpeech.route(request, response, { json: path === SPEECH_RPC_PATH,
+        authorizeAgent: agentId => canAccessAgent(found.userId, agentId),
         resolveAgent: agentId => verifyAgent(agentId, { includeProfile: true, userId: found.userId }) });
     }
     if (path === AVATAR_IMAGE_LOCAL_PATH || path === AVATAR_IMAGE_RPC_PATH) {
@@ -1988,12 +2031,11 @@ export async function createSelfHostServer(options = {}) {
       };
 
       if (taskControlMethods.has(rpcMethod)) {
-        for (const key of ["agentId", "id"]) {
-          if (typeof input?.[key] === "string" && input[key]) {
-            if (key === "agentId" || tenants.ownerOf(input[key]) || !input.agentId) {
-              assertOwnedAgents([input[key]]);
-            }
-          }
+        const targetAgentId = typeof input?.agentId === "string" && input.agentId
+          ? input.agentId
+          : (typeof input?.id === "string" && input.id ? input.id : null);
+        if (targetAgentId) {
+          assertOwnedAgents([targetAgentId]);
         }
         const remote = await federation.control(rpcMethod, input);
         return sendJson(response, 200, remote ? { accepted: true } : await internalHostClient(hostUrl, internalToken)(rpcMethod, input));
@@ -2028,7 +2070,15 @@ export async function createSelfHostServer(options = {}) {
           automationWebhooks,
           body: input,
           authorizeAgent: (id) => canAccessAgent(userId, id),
-          onDeleted: (ids) => tenants.removeAgents(ids),
+          onDeleted: async (ids) => {
+            await canvasStore.removeAgents(ids);
+            await webhooks.removeAgents(ids);
+            await notifications.removeAgents(ids);
+            await suggestions.removeAgents(ids);
+            await models.removeBotRoutes(ids);
+            usageNamesCache = null;
+            await tenants.removeAgents(ids);
+          },
         });
       }
 
@@ -2091,6 +2141,8 @@ export async function createSelfHostServer(options = {}) {
         return sendJson(response, 200, rewriteSharingUrls(tickets.rewrite(created, found.id, origin), mainOrigin));
       }
 
+      const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const AGENT_ID_RPC_RE = /(?:Agent|Group|Transcript|Prompt|Automation|Routine|Session|Run|Chat|Memory|Conversation|Message|Turn)/;
       const referencedAgents = [];
       for (const field of ["agentId", "sourceAgentId", "targetAgentId"]) {
         if (typeof input?.[field] === "string" && input[field]) referencedAgents.push(input[field]);
@@ -2098,14 +2150,14 @@ export async function createSelfHostServer(options = {}) {
       for (const field of ["agentIds", "memberIds"]) {
         if (Array.isArray(input?.[field])) referencedAgents.push(...input[field]);
       }
-      if (Array.isArray(input?.ids) && (rpcMethod.includes("Agent") || input.ids.some((id) => tenants.ownerOf(id)))) {
+      if (Array.isArray(input?.ids) && (AGENT_ID_RPC_RE.test(rpcMethod) || input.ids.some((id) => typeof id === "string" && UUID_RE.test(id)))) {
         referencedAgents.push(...input.ids);
       }
       if (
         typeof input?.id === "string" &&
         input.id &&
         !input.agentId &&
-        (/(?:Agent|Group)/.test(rpcMethod) || Boolean(tenants.ownerOf(input.id)))
+        (AGENT_ID_RPC_RE.test(rpcMethod) || UUID_RE.test(input.id))
       ) {
         referencedAgents.push(input.id);
       }

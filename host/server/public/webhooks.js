@@ -90,5 +90,13 @@ export function createWebhookEditor({ api, toast, act }) {
   const clearKey = () => { $('#hook-key').value = ''; };
   credential.addEventListener('close', clearKey);
   for (const control of credential.querySelectorAll('[data-close]')) control.addEventListener('click', clearKey);
-  return { load };
+  return {
+    load,
+    reset() {
+      current = null; hooks = [];
+      editor.close(); credential.close();
+      $('#hook-list')?.replaceChildren();
+      $('#hook-events')?.replaceChildren();
+    },
+  };
 }

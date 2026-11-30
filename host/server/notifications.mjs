@@ -26,6 +26,15 @@ export class Notifications {
     const sliced = items.slice(index + 1);
     return filter ? sliced.filter(filter) : sliced;
   }
+  async removeAgents(agentIds) {
+    const doomed = new Set((agentIds ?? []).filter((id) => typeof id === "string" && id));
+    if (!doomed.size) return 0;
+    return this.store.mutate((state) => {
+      const before = state.items.length;
+      state.items = state.items.filter((item) => !item?.agentId || !doomed.has(item.agentId));
+      return before - state.items.length;
+    });
+  }
   async publish(input) {
     check(
       ["message", "completed", "attention", "failed", "test", "update"].includes(input.type),

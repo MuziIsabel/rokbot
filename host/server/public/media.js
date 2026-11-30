@@ -92,5 +92,14 @@ export function createMediaEditor({ api, act }) {
     models.replaceChildren(modelHead.head, modelList);
   }
   defaults.onsubmit = event => { event.preventDefault(); act(event.submitter, () => save({ ...config, defaults: Object.fromEntries(new FormData(defaults)) })); };
-  return { async load() { config = await api('/admin/api/media'); render(); } };
+  return {
+    async load() { config = await api('/admin/api/media'); render(); },
+    reset() {
+      config = undefined; catalog = []; currentModel = undefined;
+      editor.dialog.close();
+      $('#media-default-rows')?.replaceChildren();
+      providers.replaceChildren();
+      models.replaceChildren();
+    },
+  };
 }

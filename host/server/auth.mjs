@@ -381,12 +381,18 @@ export class Auth {
       state.users.splice(index, 1);
       state.sessions = state.sessions.filter((s) => s.userId !== id);
       state.pairing = state.pairing.filter((p) => p.userId !== id);
+      const remainingDevices = [];
       for (const device of state.devices) {
-        if ((device.userId ?? PRIMARY_USER_ID) === id && !device.revokedAt) {
-          device.revokedAt = now;
-          revokedDeviceIds.push(device.id);
+        if ((device.userId ?? PRIMARY_USER_ID) === id) {
+          if (!device.revokedAt) {
+            device.revokedAt = now;
+            revokedDeviceIds.push(device.id);
+          }
+          continue;
         }
+        remainingDevices.push(device);
       }
+      state.devices = remainingDevices;
     });
     return { ok: true, revokedDeviceIds };
   }
@@ -823,11 +829,19 @@ export class Auth {
           other.platform !== current.platform
         )
           continue;
-        if ((other.userId ?? PRIMARY_USER_ID) !== currentOwner) continue;
+        const otherOwner = other.userId ?? PRIMARY_USER_ID;
         const sameClientId = Boolean(
           normalizedClientDeviceId &&
             other.clientDeviceId === normalizedClientDeviceId,
         );
+        if (otherOwner !== currentOwner) {
+          // Never share a physical clientDeviceId across users; revoke the prior user's device slot.
+          if (sameClientId) {
+            other.revokedAt ??= now;
+            revokedDuplicateIds.push(other.id);
+          }
+          continue;
+        }
         const sameLegacyIdentity = Boolean(
           !other.clientDeviceId &&
             effectiveBundleId &&

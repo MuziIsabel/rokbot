@@ -175,6 +175,21 @@ export class Library {
     }
     return lib;
   }
+  async removeUser(userId) {
+    check(
+      typeof userId === "string" && /^[a-z0-9][a-z0-9_-]{1,62}$/.test(userId),
+      400,
+      "用户 ID 无效",
+    );
+    if (userId === "default") return;
+    const pending = this.userLoads.get(userId);
+    if (pending) await pending.catch(() => {});
+    const lib = this.userLibraries.get(userId);
+    if (lib) {
+      await Promise.all([lib.tail, lib.index.tail]).catch(() => {});
+      this.userLibraries.delete(userId);
+    }
+  }
   async flush() {
     await Promise.all([
       this.tail,

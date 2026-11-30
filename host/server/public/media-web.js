@@ -64,5 +64,13 @@ export function createWebServicesEditor({ api, act }) {
     const result = await api('/admin/api/web-services/test', { method: 'POST', body: Object.fromEntries(new FormData(testing)) });
     $('#web-test-status').textContent = result.sources === undefined ? t('已读取 {0} 个字符', result.characters) : t('找到 {0} 个来源', result.sources);
   }); };
-  return { async load() { config = await api('/admin/api/web-services'); render(); } };
+  return {
+    async load() { config = await api('/admin/api/web-services'); render(); },
+    reset() {
+      config = undefined;
+      routes.replaceChildren();
+      $('#web-providers')?.replaceChildren();
+      $('#web-test-status').textContent = '';
+    },
+  };
 }

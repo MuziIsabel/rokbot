@@ -100,5 +100,17 @@ export function createPromptEditor({ api, toast, busy }) {
   $('#prompt-save').onclick = event => perform(event.currentTarget, () => save());
   $('#prompt-restore-original').onclick = event => perform(event.currentTarget, () => save('original'));
   $('#prompt-restore-previous').onclick = event => perform(event.currentTarget, () => save('previous'));
-  return { load: () => load() };
+  return {
+    load: () => load(),
+    reset() {
+      selected = null; entries = [];
+      $('#prompt-workspace').hidden = true;
+      $('#prompt-empty').hidden = false;
+      $('#prompt-draft').value = '';
+      $('#prompt-source').textContent = '';
+      $('#prompt-diff-lines')?.replaceChildren();
+      $('#prompt-assembled').textContent = '';
+      $('#prompt-tools')?.replaceChildren();
+    },
+  };
 }

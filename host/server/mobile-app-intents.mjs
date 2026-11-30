@@ -82,10 +82,10 @@ export async function mobileAppIntentRpc(hostCall, method, args, { canAccessAgen
   if (method === 'UpdateGrokBotAgent') {
     const id = typeof args?.id === 'string' ? args.id.trim() : '';
     check(id.length > 0 && id.length <= 256, 400, 'Invalid Bot ID');
-    if (canAccessAgent) check(canAccessAgent(id), 404, 'Bot not found');
+    if (canAccessAgent) check(canAccessAgent(id), 404, 'Bot 不存在');
     const rows = await hostCall('listAgents', {});
     check(Array.isArray(rows), 502, 'Invalid Host Bot list');
-    check(rows.some(row => allowed(row) && row.id === id), 404, 'Bot not found');
+    check(rows.some(row => allowed(row) && row.id === id), 404, 'Bot 不存在');
     const profile = {};
     for (const field of ['name', 'description', 'title', 'avatarShape', 'avatarColor']) {
       if (typeof args[field] === 'string') profile[field] = args[field];
@@ -103,17 +103,17 @@ export async function mobileAppIntentRpc(hostCall, method, args, { canAccessAgen
     const updatedRows = await hostCall('listAgents', {});
     check(Array.isArray(updatedRows), 502, 'Invalid Host Bot list');
     const updated = updatedRows.find(row => row && row.id === id);
-    check(updated, 404, 'Bot not found');
+    check(updated, 404, 'Bot 不存在');
     return { agent: listAgent(updated) };
   }
   const identity = messageIdentity(args);
-  if (canAccessAgent) check(canAccessAgent(identity.agentId), 404, 'Bot not found');
+  if (canAccessAgent) check(canAccessAgent(identity.agentId), 404, 'Bot 不存在');
   if (method === 'GetGrokBotSendStatus')
     return acceptanceReply(await hostCall('promptAcceptanceStatus', identity), identity.agentId);
 
   const body = sendArguments(args), rows = await hostCall('listAgents', {});
   check(Array.isArray(rows), 502, 'Invalid Host Bot list');
-  check(rows.some(row => allowed(row) && row.id === identity.agentId), 404, 'Bot not found');
+  check(rows.some(row => allowed(row) && row.id === identity.agentId), 404, 'Bot 不存在');
   const before = await hostCall('promptAcceptanceStatus', identity);
   // Always let sendPrompt validate the input digest, including when a nonce was
   // previously accepted. Its durable ledger also coalesces concurrent retries.

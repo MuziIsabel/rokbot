@@ -5,14 +5,18 @@ import { renderNavigation, markNavigation, renderPageHead, pageTitle } from './n
 import { modules, resolve, viewsOf } from './admin-routes.js';
 import { setupPrivacy } from './privacy.js';
 import { createLoginStage } from './login.js';
+import {
+  ADMIN_ONLY_PAGES,
+  ADMIN_ONLY_TABS,
+  INHERITED_READONLY_TABS,
+  createRoleLockController,
+} from './role-locks.js';
 
 const sessionPaths = new Set(['/admin/api/session', '/admin/api/login', '/admin/api/setup']);
 const expiredSession = () => new Error(t('会话已过期，请重新登录。'));
-const adminOnlyPages = new Set(['clients']);
-const adminOnlyTabs = new Set(['devices/network', 'devices/execution', 'devices/federation', 'bots/apps', 'bots/sharing', 'bots/migrate']);
-const inheritedReadonlyPanels = new Set(['model', 'speech', 'media', 'web-services', 'harness', 'skills', 'prompts', 'webhooks']);
 let initialized = false, state = null, route = null, poll = null, toastTimer;
 let consoleSession = null, statusPending = null, currentUser = null;
+const roleLocks = createRoleLockController($('#page-body'));
 
 function toast(message, error = false) {
   clearTimeout(toastTimer);
@@ -114,6 +118,7 @@ function showAuth(message = '') {
   $('#auth-password').placeholder = initialized ? t('密码') : t('新的管理员密码，至少 12 个字符');
   $('#auth-submit').setAttribute('aria-label', initialized ? t('登录') : t('创建管理员'));
   $('#auth-password').value = '';
+  roleLocks.disconnect();
   for (const view of Object.values(views)) view.reset?.();
   for (const dialog of all('dialog[open]')) dialog.close();
   loginStage.show(message);
@@ -159,21 +164,19 @@ function applyBlock(panel, block) {
 function applyRoleLocks() {
   const isMember = currentUser?.role === 'member';
   for (const link of all('#nav .nav-item[data-route]')) {
-    link.hidden = isMember && adminOnlyPages.has(link.dataset.route);
+    link.hidden = isMember && ADMIN_ONLY_PAGES.has(link.dataset.route);
   }
   if (route) {
     for (const tabLink of all('#page-head .route-tab[data-tab]')) {
-      tabLink.hidden = isMember && adminOnlyTabs.has(`${route.page.id}/${tabLink.dataset.tab}`);
+      tabLink.hidden = isMember && ADMIN_ONLY_TABS.has(`${route.page.id}/${tabLink.dataset.tab}`);
     }
   }
-  const hostInput = $('#profile-form [name=hostName]');
-  if (hostInput) hostInput.disabled = isMember;
   const policyEl = $('#model-device-policy');
   if (policyEl) policyEl.hidden = isMember;
 
   let banner = $('#inherited-config-banner');
-  const activePanels = route ? viewsOf(route.tab) : [];
-  const showBanner = isMember && activePanels.some(id => inheritedReadonlyPanels.has(id));
+  const routeKey = route ? `${route.page.id}/${route.tab.id}` : '';
+  const showBanner = isMember && INHERITED_READONLY_TABS.has(routeKey);
   if (!banner && showBanner) {
     banner = node('p', 'hint', t('当前后台配置跟随管理员设置（只读），如需调整请联系管理员。'));
     banner.id = 'inherited-config-banner';
@@ -182,28 +185,12 @@ function applyRoleLocks() {
     banner.hidden = !showBanner;
   }
 
-  for (const id of inheritedReadonlyPanels) {
-    const panel = $(`[data-panel="${id}"]`);
-    if (!panel) continue;
-    for (const el of panel.querySelectorAll('input, textarea, select, sand-select, button[type="submit"], #hook-add, #add-model-provider, #add-model-profile, #sync-model-contexts, #auto-fill-model-contexts')) {
-      if (isMember) {
-        if (!el.hasAttribute('data-inherited-readonly')) {
-          el.dataset.inheritedWasDisabled = el.disabled ? '1' : '0';
-          el.setAttribute('data-inherited-readonly', '1');
-        }
-        el.disabled = true;
-      } else if (el.hasAttribute('data-inherited-readonly')) {
-        el.disabled = el.dataset.inheritedWasDisabled === '1';
-        el.removeAttribute('data-inherited-readonly');
-        delete el.dataset.inheritedWasDisabled;
-      }
-    }
-  }
+  roleLocks.sync(isMember);
 }
 
 function showRoute(scrollTo = null) {
   let next = resolve(location.hash, location.search);
-  if (currentUser?.role === 'member' && (adminOnlyPages.has(next.page.id) || adminOnlyTabs.has(`${next.page.id}/${next.tab.id}`))) {
+  if (currentUser?.role === 'member' && (ADMIN_ONLY_PAGES.has(next.page.id) || ADMIN_ONLY_TABS.has(`${next.page.id}/${next.tab.id}`))) {
     next = resolve('#/overview');
     history.replaceState(history.state, '', `${location.pathname}${next.hash}`);
   }
@@ -227,15 +214,17 @@ function showRoute(scrollTo = null) {
     panel.hidden = index < 0; panel.style.order = index < 0 ? '' : String(index);
   }
   for (const block of tab.blocks) applyBlock(panelFor(block.view), block);
+  applyRoleLocks();
   document.title = `${pageTitle(page, tab)} · RokBot Host`;
   closeMenu();
   if (changed) window.scrollTo(0, 0);
   for (const id of shown) {
-    createView(id).then(view => {
+    createView(id).then(async view => {
       if (route !== next) return;
       for (const block of tab.blocks.filter(block => block.view === id)) applyBlock(panelFor(id), block);
       applyRoleLocks();
-      return view.load?.();
+      await view.load?.();
+      if (route === next) applyRoleLocks();
     }).catch(error => toast(error.message, true));
   }
   const target = scrollTo ?? next.scrollTo;

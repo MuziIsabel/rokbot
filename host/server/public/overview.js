@@ -2,6 +2,7 @@ import { t, html, locale } from './i18n.js';
 import { $, node, status } from './ui.js';
 import { icon } from './icons.js';
 import { pages, routeHash } from './admin-routes.js';
+import { ADMIN_ONLY_PAGES, ADMIN_ONLY_TABS } from './role-locks.js';
 import { blink, createGaze } from './face.js';
 import { createCrew } from './crew.js';
 import { formatCount, formatExactCount, withRequestUnit } from './usage-format.js';
@@ -66,11 +67,13 @@ export function createOverview({ api, status: current }) {
   // One card per page of the console (admin-routes.js); each row opens a tab of that page.
   for (const page of pages.filter(page => page.id !== 'overview')) {
     const section = node('section', 'section'), head = node('div', 'section-head'), card = node('div', 'card');
+    section.dataset.overviewPage = page.id;
     const title = node('a', 'section-title section-link', t(page.label)); title.href = routeHash(page);
     head.append(title);
     const tabs = page.tabs.length > 1 ? page.tabs : [{ ...page.tabs[0], label: page.label }];
     for (const tab of tabs) {
       const row = node('a', 'row link'); row.href = routeHash(page, page.tabs.find(item => item.id === tab.id));
+      row.dataset.overviewTab = `${page.id}/${tab.id}`;
       const label = node('span', 'row-title', t(tab.label)), copyNode = node('span', 'row-copy');
       const control = node('span', 'row-control auto'), chevron = node('span', 'chevron'); chevron.innerHTML = icon('chevron');
       const key = tab.summary;
@@ -82,6 +85,15 @@ export function createOverview({ api, status: current }) {
     }
     const glyph = node('span', 'section-icon'); glyph.innerHTML = icon(page.icon); head.prepend(glyph);
     section.append(head, card); $('#overview-groups').append(section);
+  }
+  const adminSummaryViews = new Set(['apps', 'network', 'execution', 'federation', 'sharing']);
+  function syncOverviewVisibility(isMember) {
+    for (const section of $('#overview-groups').querySelectorAll('[data-overview-page]')) {
+      section.hidden = isMember && ADMIN_ONLY_PAGES.has(section.dataset.overviewPage);
+      for (const row of section.querySelectorAll('[data-overview-tab]')) {
+        row.hidden = isMember && ADMIN_ONLY_TABS.has(row.dataset.overviewTab);
+      }
+    }
   }
   blink(crew.faces);
   createGaze(crew.faces, { active: () => !panel.hidden });
@@ -119,9 +131,10 @@ export function createOverview({ api, status: current }) {
       t('{0} 个在线客户端', state.notifications?.onlineSubscribers ?? 0), '#/devices/list');
   }
   function renderAttention(state) {
+    const isMember = state?.user?.role === 'member';
     const items = [];
-    if (!state.model.configured) items.push(['还没有对话模型', '配置 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages 接口后，Host 才会启动。', '配置模型', 'model']);
-    if (state.host.waitingForExecutionNode) items.push(['需要执行节点', '分机部署需要连接独立的执行电脑，Bot 才能开始聊天。', '配置节点', 'execution']);
+    if (!isMember && !state.model.configured) items.push(['还没有对话模型', '配置 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages 接口后，Host 才会启动。', '配置模型', 'model']);
+    if (!isMember && state.host.waitingForExecutionNode) items.push(['需要执行节点', '分机部署需要连接独立的执行电脑，Bot 才能开始聊天。', '配置节点', 'execution']);
     if (!state.devices.some(device => !device.revokedAt)) items.push(['还没有配对设备', '用配对码连接电脑或手机客户端。', '配对设备', 'devices']);
     $('#attention').hidden = !items.length;
     $('#attention-list').replaceChildren(...items.map(([title, hint, action, view]) => {
@@ -134,6 +147,7 @@ export function createOverview({ api, status: current }) {
   }
   function render(state) {
     const bots = state.host.agents.filter(agent => !agent.isGroup);
+    syncOverviewVisibility(state?.user?.role === 'member');
     $('#hero-status-error').hidden = true;
     $('#hero-host').hidden = $('#bot-crew').hidden = $('#hero-usage').hidden = $('#overview-health').hidden = false;
     $('#hero-title').replaceChildren(...headline(state, bots).filter(Boolean).map(line => node('span', '', line)));
@@ -177,11 +191,25 @@ export function createOverview({ api, status: current }) {
   }
   async function load() {
     const state = current(); if (state) render(state);
+    const isMember = state?.user?.role === 'member';
     await Promise.all([loadUsage().catch(() => { $('#hero-usage').textContent = ''; }),
-      ...Object.entries(summaries).filter(([, [paths]]) => paths).map(async ([view, [paths, summarize]]) => {
-        try { show(view, summarize(await Promise.all(paths.map(path => api(path))), state)); }
-        catch { show(view, ['—', false]); }
-      })]);
+      ...Object.entries(summaries)
+        .filter(([view, [paths]]) => paths && !(isMember && adminSummaryViews.has(view)))
+        .map(async ([view, [paths, summarize]]) => {
+          try { show(view, summarize(await Promise.all(paths.map(path => api(path))), state)); }
+          catch { show(view, ['—', false]); }
+        })]);
   }
-  return { load, status: render, statusUnavailable };
+  return {
+    load,
+    status: render,
+    statusUnavailable,
+    reset() {
+      syncOverviewVisibility(false);
+      $('#attention').hidden = true;
+      $('#attention-list').replaceChildren();
+      $('#hero-usage').textContent = '';
+      for (const [view] of Object.entries(summaries)) show(view, ['—', false]);
+    },
+  };
 }

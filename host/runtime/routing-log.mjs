@@ -1,6 +1,6 @@
-import { appendFile, mkdir, readFile, readdir, unlink } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 export function taskPreview(state) {
   return String(state.at(-1)?.text ?? '').replace(/(?:apikey_|sk-)[A-Za-z0-9_-]{16,}/g, '[redacted]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]').replace(/\s+/g, ' ').trim().slice(0, 240);
@@ -42,4 +42,50 @@ export async function recentRouting(directory, limit = 100) {
     if (records.length >= limit) break;
   }
   return records.sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
+}
+
+/** Remove routing-log rows belonging to deleted Bots (`agentIds`). */
+export async function removeRoutingForAgents(directory, agentIds) {
+  const doomed = new Set((agentIds ?? []).filter(id => typeof id === 'string' && id));
+  if (!directory || !doomed.size) return 0;
+  const files = await readdir(directory).catch(error => (error.code === 'ENOENT' ? [] : Promise.reject(error)));
+  let removed = 0;
+  for (const name of files) {
+    if (!/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)) continue;
+    const filePath = join(directory, name);
+    const raw = await readFile(filePath, 'utf8').catch(error => (error.code === 'ENOENT' ? null : Promise.reject(error)));
+    if (raw === null) continue;
+    const kept = [];
+    let fileRemoved = 0;
+    for (const line of raw.split('\n')) {
+      if (!line) continue;
+      let parsed = null;
+      try { parsed = JSON.parse(line); } catch {}
+      if (parsed && typeof parsed.agentId === 'string' && doomed.has(parsed.agentId)) {
+        fileRemoved++;
+        continue;
+      }
+      kept.push(line);
+    }
+    if (!fileRemoved) continue;
+    removed += fileRemoved;
+    if (kept.length === 0) {
+      await rm(filePath, { force: true });
+      continue;
+    }
+    const tmp = `${filePath}.${randomBytes(8).toString('hex')}.tmp`;
+    let handle;
+    try {
+      handle = await open(tmp, 'wx', 0o600);
+      await handle.writeFile(`${kept.join('\n')}\n`);
+      await handle.sync();
+      await handle.close();
+      handle = null;
+      await rename(tmp, filePath);
+    } finally {
+      await handle?.close();
+      await rm(tmp, { force: true });
+    }
+  }
+  return removed;
 }

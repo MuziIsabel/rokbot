@@ -131,14 +131,18 @@ export class AudioSpeech {
    * with the TextToSpeech JSON shape { audio: base64, mimeType } when the caller asks for JSON
    * (the mobile RPC path, or an Accept header that names JSON and no audio type).
    */
-  async route(request, response, { json = false, resolveAgent } = {}) {
+  async route(request, response, { json = false, resolveAgent, authorizeAgent = null } = {}) {
     check(request.method === 'POST', 405, 'Method not allowed');
     const body = await jsonBody(request, 64 * 1024);
     check(typeof body.text === 'string', 400, 'Speech text is required');
     const accept = String(request.headers.accept ?? '').toLowerCase();
     const wantsJson = json || (accept.includes('application/json') && !accept.includes('audio/'));
-    const agentId = typeof body.agentId === 'string' && body.agentId.length <= 256 ? body.agentId : '';
-    const agent = agentId && resolveAgent ? await resolveAgent(agentId).catch(() => undefined) : undefined;
+    const agentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+    if (agentId && authorizeAgent) {
+      check(agentId.length <= 256, 400, 'Bot ID 无效');
+      check(await authorizeAgent(agentId), 404, 'Bot 不存在');
+    }
+    const agent = agentId && agentId.length <= 256 && resolveAgent ? await resolveAgent(agentId).catch(() => undefined) : undefined;
     const abort = new AbortController();
     response.on('close', () => { if (!response.writableFinished) abort.abort(); });
     const { audio, mimeType } = await this.synthesize(body.text, { agent, signal: abort.signal });

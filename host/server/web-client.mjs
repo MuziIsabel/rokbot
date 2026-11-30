@@ -317,6 +317,17 @@ export class WebClient {
     });
     return ticket;
   }
+  revokeUserTickets(userId) {
+    if (typeof userId !== 'string' || !userId) return 0;
+    let revoked = 0;
+    for (const [key, item] of this.tickets) {
+      if ((item.userId ?? 'default') === userId) {
+        this.tickets.delete(key);
+        revoked++;
+      }
+    }
+    return revoked;
+  }
   /** Consumes a ticket and returns the device metadata it was issued for. */
   redeemTicket(ticket) {
     const key = typeof ticket === 'string' && /^[A-Za-z0-9_-]{43}$/.test(ticket) ? hash(ticket) : null;

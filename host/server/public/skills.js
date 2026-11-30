@@ -91,5 +91,12 @@ export function createSkillsEditor({ api, toast, act }) {
     body.files = [{ path: 'SKILL.md', encoding: 'utf8', content: form.elements.markdown.value }, ...resources];
     await api('/admin/api/skills', { method: 'POST', body }); editor.close(); await load(); toast(t('配置已保存'));
   }); };
-  return { load };
+  return {
+    load,
+    reset() {
+      selected = null; resources = [];
+      editor.close();
+      $('#skills-list')?.replaceChildren();
+    },
+  };
 }

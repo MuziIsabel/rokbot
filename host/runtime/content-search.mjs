@@ -1293,3 +1293,39 @@ export function startLocalContentSearch(context, library, options = {}) {
     recoverNow: () => index.recoverNow(),
   };
 }
+
+/**
+ * Removes all search-index entries for deleted Bots (`agentIds`) directly from `<sandRootDir>/search-index.db`.
+ * Delete triggers on `messages` and `media` automatically keep FTS5 tables synchronized.
+ */
+export function removeAgentsFromSearchIndex(sandRootDir, agentIds) {
+  const cleanIds = [...new Set((agentIds ?? []).filter(id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id)))];
+  if (!sandRootDir || cleanIds.length === 0) return { removed: 0, skipped: false };
+  const dbPath = join(resolve(sandRootDir), SAND_SEARCH_INDEX_FILE_NAME);
+  if (!existsSync(dbPath)) return { removed: 0, skipped: false };
+  let db;
+  try {
+    const info = lstatSync(dbPath);
+    if (info.isSymbolicLink() || !info.isFile()) return { removed: 0, skipped: true };
+    db = new DatabaseSync(dbPath);
+    db.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
+    const placeholders = cleanIds.map(() => '?').join(',');
+    let removed = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const table of ['messages', 'media', 'agents', 'server_cursors']) {
+        const res = db.prepare(`DELETE FROM ${table} WHERE agent_id IN (${placeholders})`).run(...cleanIds);
+        removed += Number(res?.changes ?? 0);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+    return { removed, skipped: false };
+  } catch (error) {
+    return { removed: 0, skipped: true, error: String(error?.message ?? error) };
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}

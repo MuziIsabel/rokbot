@@ -232,6 +232,21 @@ export class CanvasStore {
     return await serialized(this.root, () => this.#remove(canvasId));
   }
 
+  async removeAgents(agentIds) {
+    const doomed = new Set((agentIds ?? []).filter((id) => typeof id === "string" && id));
+    if (!doomed.size) return 0;
+    return await serialized(this.root, async () => {
+      const metas = await this.list();
+      let removed = 0;
+      for (const meta of metas) {
+        if (meta.agentId && doomed.has(meta.agentId)) {
+          if (await this.#remove(meta.id)) removed++;
+        }
+      }
+      return removed;
+    });
+  }
+
   async #remove(canvasId) {
     const meta = await this.readMeta(canvasId);
     if (!meta) return false;

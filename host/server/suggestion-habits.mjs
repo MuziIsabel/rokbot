@@ -431,6 +431,22 @@ export class SuggestionHabits {
     return this.#mutate(state => { state.agents = {}; });
   }
 
+  removeAgents(agentIds) {
+    const doomed = new Set((agentIds ?? []).filter(id => typeof id === 'string' && id));
+    if (!doomed.size) return Promise.resolve(0);
+    for (const id of doomed) this.refreshing.delete(id);
+    return this.#mutate(state => {
+      let removed = 0;
+      for (const id of doomed) {
+        if (state.agents && Object.hasOwn(state.agents, id)) {
+          delete state.agents[id];
+          removed++;
+        }
+      }
+      return removed;
+    });
+  }
+
   summary() {
     const agents = Object.values(this.state.agents ?? {});
     return {

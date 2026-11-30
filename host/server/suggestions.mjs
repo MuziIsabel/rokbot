@@ -221,6 +221,18 @@ export class SuggestionsSettings {
     return instance;
   }
 
+  async removeUser(userId) {
+    check(typeof userId === 'string' && /^[a-z0-9][a-z0-9_-]{1,62}$/.test(userId), 400, '用户 ID 无效');
+    if (userId === 'default') return;
+    const pending = this.userLoads.get(userId);
+    if (pending) await pending.catch(() => {});
+    const instance = this.userSettings.get(userId);
+    if (instance) {
+      await instance.store.tail.catch(() => {});
+      this.userSettings.delete(userId);
+    }
+  }
+
   async flush() {
     await Promise.all([
       this.store.tail,
@@ -1050,6 +1062,37 @@ export class SuggestionsService {
       await this.persisted.mutate(state => { state.agents = {}; }).catch(() => {});
     }
     return { cleared: true, ...this.habits.summary() };
+  }
+
+  async removeAgents(agentIds) {
+    const doomed = new Set((agentIds ?? []).filter(id => typeof id === 'string' && id));
+    if (!doomed.size) return 0;
+    for (const id of doomed) {
+      const timer = this.prefetchTimers.get(id);
+      if (timer) clearTimeout(timer);
+      this.prefetchTimers.delete(id);
+      for (const key of this.cache.keys()) {
+        if (key.startsWith(`${id}|`)) this.cache.delete(key);
+      }
+      for (const key of this.completionCache.keys()) {
+        if (key.startsWith(`${id}|`)) this.completionCache.delete(key);
+      }
+    }
+    const habitsRemoved = (await this.habits.removeAgents?.([...doomed]).catch(() => 0)) ?? 0;
+    let persistedRemoved = 0;
+    if (this.persisted?.value) {
+      persistedRemoved = await this.persisted.mutate(state => {
+        let count = 0;
+        for (const id of doomed) {
+          if (state.agents && Object.hasOwn(state.agents, id)) {
+            delete state.agents[id];
+            count++;
+          }
+        }
+        return count;
+      }).catch(() => 0);
+    }
+    return habitsRemoved + persistedRemoved;
   }
 
   habitsSummary({ settings: settingsOverride = null, agentFilter = null } = {}) {

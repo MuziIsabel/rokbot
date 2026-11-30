@@ -253,3 +253,7 @@ sand-select[disabled] { color: var(--sand-text-quaternary); border-color: var(--
 .select-option-label { min-width: 0; overflow-wrap: anywhere; }
 .select-group + .select-group, .select-option + .select-group { margin-top: 4px; padding-top: 4px; border-top: var(--hairline) solid var(--sand-border-tertiary-translucent); }
 .select-group-label { padding: 6px 10px 4px 28px; color: var(--sand-text-tertiary); font: var(--text-label); }
+
+/* Inherited read-only controls for member users: non-interactive and visually muted. */
+[data-inherited-readonly="1"] { pointer-events: none; opacity: 0.58; cursor: not-allowed; }
+label:has(> [data-inherited-readonly="1"]), label:has([data-inherited-readonly="1"]) { cursor: not-allowed; }
