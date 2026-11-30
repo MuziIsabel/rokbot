@@ -32,6 +32,9 @@ const TINY_PNG = Buffer.from(
 test("device RPC policy reads the keys the core reads, not the ones that look like a Bot id", () => {
   assert.deepEqual(deviceRpcPolicy("getAgentTranscript"), { access: "agent", agentPaths: ["id"] });
   assert.equal(deviceRpcPolicy("setBoxSecrets").access, "admin");
+  for (const method of ["ensureForeverBox", "handBackForeverBox", "getForeverBoxStatus", "getBoxSecretsStatus"]) {
+    assert.equal(deviceRpcPolicy(method).access, "admin", `${method} must be admin-only`);
+  }
   assert.equal(deviceRpcPolicy("deliverAgentMessage").access, "host-only");
   assert.equal(deviceRpcPolicy("listAllAutomations").access, "open");
   assert.equal(deviceRpcPolicy("methodAFutureBasePackageAdds").access, "unknown");
@@ -309,11 +312,18 @@ test("a member's device cannot reach another user's Bot through /api, /avatars o
   await refused("syncUserSecrets", bobToken, { secrets: {} }, 403);
   await refused("deliverAgentMessage", adminToken, { messageId: "m", from: "x", toAgentId: AGENT_B, text: "t" }, 404);
 
-  // Host-level configuration and secrets.
-  for (const method of ["setBoxSecrets", "revealBoxCardSecrets", "carryBoxSecretsToBot", "updateHostNow", "publishBotTemplate", "completeMcpOAuth", "setHostSettings"]) {
+  // Host-level configuration, shared ForeverBox controls, and secrets.
+  for (const method of [
+    "setBoxSecrets", "getBoxSecretsStatus", "revealBoxCardSecrets", "carryBoxSecretsToBot",
+    "ensureForeverBox", "handBackForeverBox", "getForeverBoxStatus",
+    "updateHostNow", "publishBotTemplate", "completeMcpOAuth", "setHostSettings",
+  ]) {
     await refused(method, bobToken, {}, 403);
   }
   assert.equal((await call("revealBoxCardSecrets", adminToken, { names: [] })).status, 200);
+  for (const method of ["ensureForeverBox", "handBackForeverBox", "getForeverBoxStatus", "getBoxSecretsStatus"]) {
+    assert.equal((await call(method, adminToken, {})).status, 200, `admin must be able to call ${method}`);
+  }
 
   // A method this Host's table does not list: refused for a member, still forwarded for an administrator.
   await refused("methodAFutureBasePackageAdds", bobToken, { anything: true }, 404);
