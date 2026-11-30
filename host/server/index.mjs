@@ -806,7 +806,13 @@ export async function createSelfHostServer(options = {}) {
       if (method === "GET") return sendJson(response, 200, { users: auth.users() });
       if (method === "POST") {
         const created = await auth.createUser(await jsonBody(request));
-        await tenants.ensureUserWorkspace(created.id, created.tenantId);
+        try {
+          await tenants.ensureUserWorkspace(created.id, created.tenantId);
+        } catch (error) {
+          // No account without its workspace: it could sign in and its Bots would have no owner's folder.
+          await auth.deleteUser(created.id).catch(() => {});
+          throw error;
+        }
         return sendJson(response, 201, { user: created });
       }
       throw new HttpError(405, "Method not allowed");
@@ -817,8 +823,8 @@ export async function createSelfHostServer(options = {}) {
       const targetId = userItemMatch[1];
       if (method === "PATCH") {
         const body = await jsonBody(request);
-        const result = await auth.updateUser(targetId, body);
-        if (result.user?.disabled || body?.role !== undefined) {
+        const result = await auth.updateUser(targetId, body, { actorId: userId, actorSessionHash: actor.hash });
+        if (result.user?.disabled || body?.role !== undefined || body?.password) {
           webClient.revokeUserTickets(targetId);
         }
         await revokeUserDevices(result.revokedDeviceIds);
@@ -829,8 +835,9 @@ export async function createSelfHostServer(options = {}) {
         const result = await auth.deleteUser(targetId, { actorId: userId });
         webClient.revokeUserTickets(targetId);
         await revokeUserDevices(result.revokedDeviceIds);
+        let coreDeleted = true;
         if (ownedAgentIds.length > 0) {
-          let coreDeleted = false;
+          coreDeleted = false;
           try {
             await internalHostClient(hostUrl, internalToken)(
               "deleteAgents",
@@ -858,13 +865,19 @@ export async function createSelfHostServer(options = {}) {
           await removeUsageForAgents(join(dataDir, "usage"), ownedAgentIds);
           await removeRoutingForAgents(join(dataDir, "routing"), ownedAgentIds);
           usageNamesCache = null;
-          await tenants.removeAgents(ownedAgentIds);
+          // A Bot without an ownership record is the primary user's. While the core may still list
+          // these, their records stay and name an account that no longer exists: nobody's Bots.
+          if (coreDeleted) await tenants.removeAgents(ownedAgentIds);
         }
         await library.removeUser(targetId);
         await suggestionsSettings.removeUser(targetId);
         await profile.removeUser(targetId);
         await tenants.removeUserWorkspace(targetId);
-        return sendJson(response, 200, { ok: true, deletedAgents: ownedAgentIds.length });
+        return sendJson(response, 200, {
+          ok: true,
+          deletedAgents: coreDeleted ? ownedAgentIds.length : 0,
+          pendingAgents: coreDeleted ? 0 : ownedAgentIds.length,
+        });
       }
       throw new HttpError(405, "Method not allowed");
     }
@@ -1127,7 +1140,7 @@ export async function createSelfHostServer(options = {}) {
     }
     const ensureDeviceOwner = (deviceId) => {
       const dev = auth.device(deviceId);
-      check(dev && (isAdmin || (dev.userId ?? PRIMARY_USER_ID) === userId), 404, "设备不存在");
+      check(dev && (dev.userId ?? PRIMARY_USER_ID) === userId, 404, "设备不存在");
       return dev;
     };
     const deviceName = /^\/admin\/api\/devices\/([a-f0-9-]{36})$/.exec(path);

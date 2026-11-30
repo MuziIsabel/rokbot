@@ -17,9 +17,31 @@ import {
   DEFAULT_TENANT_ID,
   PRIMARY_USER_ID,
   VALID_ROLES,
+  validateTenantId,
   validateUserId,
   validateUsername,
 } from "./tenants.mjs";
+
+// Bounds on what one account can hold. They are per account so that one user's sign-ins, pairing
+// codes or devices can never push another user's out.
+const MAX_SESSIONS_PER_USER = 40;
+const MAX_PAIRING_CODES_PER_USER = 40;
+const MAX_DEVICES_PER_USER = 100;
+
+const ownerOf = (item) => item?.userId ?? PRIMARY_USER_ID;
+
+/** Keeps the newest `limit` entries of `userId` and every entry of the other users, in order. */
+function keepNewestOf(list, userId, limit) {
+  let excess = list.filter((item) => ownerOf(item) === userId).length - limit;
+  if (excess <= 0) return list;
+  return list.filter((item) => {
+    if (excess > 0 && ownerOf(item) === userId) {
+      excess -= 1;
+      return false;
+    }
+    return true;
+  });
+}
 
 const publicUser = (user) =>
   user
@@ -263,6 +285,7 @@ export class Auth {
   }) {
     const cleanUsername = validateUsername(username);
     check(VALID_ROLES.has(role), 400, "用户角色无效，应为 admin 或 member");
+    const cleanTenantId = validateTenantId(tenantId);
     const cleanDisplayName = validDisplayName(displayName, cleanUsername);
     const pwHash = await passwordHash(password);
     const id = `u_${randomBytes(8).toString("hex")}`;
@@ -279,7 +302,7 @@ export class Auth {
       check(state.users.length < 200, 409, "用户数量已达上限");
       const record = {
         id,
-        tenantId,
+        tenantId: cleanTenantId,
         username: cleanUsername,
         displayName: cleanDisplayName,
         role,
@@ -295,7 +318,12 @@ export class Auth {
     return created;
   }
 
-  async updateUser(id, patch = {}) {
+  /**
+   * `actorId` is the signed-in administrator making the change and `actorSessionHash` their
+   * console session: nobody disables or demotes the account they are signed in with, and a
+   * password change signs the account out everywhere else but not out of that session.
+   */
+  async updateUser(id, patch = {}, { actorId = null, actorSessionHash = null } = {}) {
     validateUserId(id);
     let pwHash = null;
     if (patch.password !== undefined && patch.password !== null && patch.password !== "") {
@@ -322,6 +350,7 @@ export class Auth {
 
       if (patch.role !== undefined && patch.role !== target.role) {
         check(!target.isPrimary, 400, "主管理员角色不能修改");
+        check(id !== actorId, 400, "不能修改当前登录账号的角色");
         if (target.role === "admin" && patch.role !== "admin") {
           const otherAdmins = state.users.filter(
             (u) => u && u.id !== id && u.role === "admin" && !u.disabled,
@@ -330,11 +359,12 @@ export class Auth {
         }
         target.role = patch.role;
         // Drop active sessions so new role takes effect on next login.
-        state.sessions = state.sessions.filter((s) => s.userId !== id);
+        state.sessions = state.sessions.filter((s) => ownerOf(s) !== id);
       }
 
       if (patch.disabled !== undefined && patch.disabled !== Boolean(target.disabled)) {
         check(!target.isPrimary, 400, "不能禁用主管理员");
+        check(!(patch.disabled && id === actorId), 400, "不能禁用当前登录账号");
         if (patch.disabled && target.role === "admin") {
           const otherAdmins = state.users.filter(
             (u) => u && u.id !== id && u.role === "admin" && !u.disabled,
@@ -343,10 +373,12 @@ export class Auth {
         }
         target.disabled = patch.disabled;
         if (patch.disabled) {
-          state.sessions = state.sessions.filter((s) => s.userId !== id);
-          state.pairing = state.pairing.filter((p) => p.userId !== id);
+          state.sessions = state.sessions.filter((s) => ownerOf(s) !== id);
+          state.pairing = state.pairing.filter((p) => ownerOf(p) !== id);
+          // Revoked for good: enabling the account again must not bring its old tokens back.
           for (const d of state.devices) {
-            if ((d.userId ?? PRIMARY_USER_ID) === id && !d.revokedAt) {
+            if (ownerOf(d) === id && !d.revokedAt) {
+              d.revokedAt = now;
               revokedDeviceIds.push(d.id);
             }
           }
@@ -359,6 +391,12 @@ export class Auth {
       if (pwHash) {
         target.passwordHash = pwHash;
         if (target.isPrimary) state.admin = pwHash;
+        // As `rokbot admin --reset` does: the old password's console sessions and unredeemed
+        // pairing codes end here, paired devices stay. Disabling the account revokes those too.
+        state.sessions = state.sessions.filter(
+          (s) => ownerOf(s) !== id || (actorSessionHash && s.hash === actorSessionHash),
+        );
+        state.pairing = state.pairing.filter((p) => ownerOf(p) !== id);
       }
       target.updatedAt = now;
       updated = publicUser(target);
@@ -462,9 +500,11 @@ export class Auth {
     if (adminOnly && role !== "admin") throw memberConsoleClosed();
     const token = secret();
     await this.store.mutate((state) => {
-      state.sessions = state.sessions
-        .filter((item) => item.expiresAt > Date.now())
-        .slice(-39);
+      state.sessions = keepNewestOf(
+        state.sessions.filter((item) => item.expiresAt > Date.now()),
+        userId,
+        MAX_SESSIONS_PER_USER - 1,
+      );
       state.sessions.push({
         hash: hash(token),
         expiresAt: Date.now() + this.sessionMs,
@@ -537,9 +577,11 @@ export class Auth {
     const expiresAt = Date.now() + this.pairingMs;
     const id = randomUUID();
     await this.store.mutate((state) => {
-      state.pairing = state.pairing
-        .filter((item) => item.expiresAt > Date.now())
-        .slice(-39);
+      state.pairing = keepNewestOf(
+        state.pairing.filter((item) => item.expiresAt > Date.now()),
+        userId,
+        MAX_PAIRING_CODES_PER_USER - 1,
+      );
       do {
         key = Array.from({ length: 6 }, () =>
           alphabet[randomInt(alphabet.length)],
@@ -733,15 +775,19 @@ export class Auth {
         for (const item of state.devices) {
           if (item.revokedAt || item.platform !== platform) continue;
           const itemOwner = item.userId ?? PRIMARY_USER_ID;
-          const matched =
-            item.clientDeviceId === clientDeviceId ||
-            (bundleId &&
+          const sameClientId = item.clientDeviceId === clientDeviceId;
+          // A name and a bundle id are not an identity anyone else could not also claim, so they
+          // only find this user's own older entries.
+          const sameLegacyIdentity = Boolean(
+            itemOwner === finalUserId &&
+              bundleId &&
               !item.clientDeviceId &&
               (item.bundleId ?? legacyBundleIdFor?.(item.id) ?? null) ===
                 bundleId &&
               typeof item.name === "string" &&
-              item.name.trim().toLowerCase() === nameLower);
-          if (!matched) continue;
+              item.name.trim().toLowerCase() === nameLower,
+          );
+          if (!sameClientId && !sameLegacyIdentity) continue;
           if (itemOwner === finalUserId) {
             byId.set(item.id, item);
           } else {
@@ -772,7 +818,8 @@ export class Auth {
         consume();
       } else {
         check(
-          state.devices.filter((item) => !item.revokedAt).length < 100,
+          state.devices.filter((item) => !item.revokedAt && ownerOf(item) === finalUserId).length <
+            MAX_DEVICES_PER_USER,
           409,
           "设备数量已达上限，请先撤销不用的设备",
         );

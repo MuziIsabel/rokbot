@@ -127,7 +127,8 @@ export function createUsersPage({ api, toast, busy, refresh }) {
       };
       actions.push(pwdBtn);
 
-      if (!user.isPrimary) {
+      // The server refuses a role change or a disable of the signed-in account, like a delete.
+      if (!user.isPrimary && user.id !== currentUser?.id) {
         const nextRole = user.role === 'admin' ? 'member' : 'admin';
         const roleBtn = button(nextRole === 'admin' ? t('设为管理员') : t('设为普通用户'), { size: 'sm' });
         roleBtn.onclick = () => busy(roleBtn, async () => {
