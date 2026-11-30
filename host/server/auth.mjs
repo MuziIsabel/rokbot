@@ -1011,10 +1011,24 @@ export async function handleConnectPair({
   if (onPaired) {
     await onPaired(result);
   }
+  const pairedUser = typeof auth.user === "function" ? auth.user(result.userId) : null;
   return sendJson(response, 201, {
     deviceId: result.deviceId,
     token: result.token,
     gatewayUrl: origin,
     notificationUrl: `${origin}/notifications/events`,
+    user: pairedUser
+      ? {
+          id: pairedUser.id,
+          username: pairedUser.username,
+          displayName: pairedUser.displayName,
+          role: pairedUser.role,
+        }
+      : {
+          id: result.userId ?? PRIMARY_USER_ID,
+          username: "admin",
+          displayName: "Admin",
+          role: "admin",
+        },
   });
 }

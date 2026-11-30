@@ -478,6 +478,7 @@ class ReleaseOutput(unittest.TestCase):
         conn = (IOS_ROOT / 'clients' / 'ios' / 'RBConnection.m').read_text(encoding='utf-8')
         self.assertIn('RBClientDeviceId()', conn)
         self.assertIn('@"bundleId"', conn)
+        self.assertIn('@"username"', conn)
         self.assertIn('@"password"', conn)
         self.assertIn('@"pairingKey"', conn)
         self.assertIn('rokbot.host.models', conn)

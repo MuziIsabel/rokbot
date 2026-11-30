@@ -71,17 +71,35 @@ export function clientDeviceId() {
   return `desktop-${digest}`;
 }
 
-export async function pair(server, credential, fetcher = fetch, { tunneled = false, mode = 'code' } = {}) {
+export async function pair(server, credential, fetcher = fetch, { tunneled = false, mode = 'code', username = '' } = {}) {
   server = normalizeServer(server);
   const byPassword = mode === 'password';
   const id = clientDeviceId();
   let payload;
+  let normalizedUsername = '';
   if (byPassword) {
-    if (typeof credential !== 'string' || credential.length === 0)
-      throw new Error(rokText('请输入 Host 管理员密码。', 'Enter the Host admin password.'));
-    if (credential.length > 128)
-      throw new Error(rokText('管理员密码过长。', 'Admin password is too long.'));
-    payload = { password: credential, deviceName: os.hostname(), platform: 'desktop', clientDeviceId: id };
+    const rawPassword = typeof credential === 'object' && credential !== null ? credential.password : credential;
+    const candidateUser = typeof username === 'string' && username.trim()
+      ? username.trim()
+      : (typeof credential === 'object' && credential !== null && typeof credential.username === 'string'
+        ? credential.username.trim()
+        : '');
+    normalizedUsername = candidateUser;
+    if (normalizedUsername.length > 64)
+      throw new Error(rokText('用户名过长。', 'Username is too long.'));
+    if (typeof rawPassword !== 'string' || rawPassword.length === 0)
+      throw new Error(normalizedUsername
+        ? rokText('请输入密码。', 'Enter your password.')
+        : rokText('请输入密码。', 'Enter your password.'));
+    if (rawPassword.length > 128)
+      throw new Error(rokText('密码过长。', 'Password is too long.'));
+    payload = {
+      ...(normalizedUsername ? { username: normalizedUsername } : {}),
+      password: rawPassword,
+      deviceName: os.hostname(),
+      platform: 'desktop',
+      clientDeviceId: id,
+    };
   } else {
     const pairingKey = normalizePairingCode(credential);
     if (!/^[A-Z0-9]{6}$/.test(pairingKey)) throw new Error(rokText('请输入 6 位配对码。', 'Enter a six-character pairing code.'));
@@ -96,7 +114,9 @@ export async function pair(server, credential, fetcher = fetch, { tunneled = fal
   if (!response.ok) {
     if (response.status === 401) {
       throw new Error(byPassword
-        ? rokText('管理员密码不正确。', 'Admin password is incorrect.')
+        ? (normalizedUsername
+          ? rokText('用户名或密码不正确。', 'Username or password is incorrect.')
+          : rokText('密码不正确。', 'Password is incorrect.'))
         : rokText('配对码 无效或已过期。', 'Pairing code is invalid or expired.'));
     }
     if (response.status === 429) {
@@ -111,7 +131,12 @@ export async function pair(server, credential, fetcher = fetch, { tunneled = fal
     throw new Error(rokText('Host 返回的设备凭证无效。', 'Host returned invalid device credentials.'));
   if (!tunneled && normalizeServer(result.gatewayUrl) !== server)
     throw new Error(rokText('Host 返回了不同的服务地址。', 'Host returned a different server address.'));
-  return { server, deviceId: result.deviceId, token: result.token };
+  return {
+    server,
+    deviceId: result.deviceId,
+    token: result.token,
+    ...(result.user && typeof result.user === 'object' ? { user: result.user } : {}),
+  };
 }
 
 export async function verifyDevice(server, { token, deviceId }, fetcher = fetch) {

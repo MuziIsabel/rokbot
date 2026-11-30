@@ -3,6 +3,7 @@ import { normalizePairingCode } from './pairing-code.mjs';
 const server = document.querySelector('#server');
 const tailcat = document.querySelector('#tailcat');
 const key = document.querySelector('#key');
+const username = document.querySelector('#username');
 const password = document.querySelector('#password');
 const keyGroup = document.querySelector('#key-group');
 const passwordGroup = document.querySelector('#password-group');
@@ -12,32 +13,39 @@ const status = document.querySelector('#status');
 const connect = document.querySelector('#connect');
 const disconnect = document.querySelector('#disconnect');
 let saved = null;
-let authMode = 'code';
+let authMode = 'password';
 const canRetry = () => Boolean(saved && server.value === saved.server && tailcat.checked === saved.tailcat);
 document.documentElement.lang = /^zh/i.test(window.connection.locale) ? 'zh-CN' : 'en';
 document.title = text('连接 RokBot', 'Connect RokBot');
 document.querySelector('h1').textContent = text('连接你的 RokBot', 'Connect your RokBot');
 document.querySelector('[for=server]').textContent = text('Host 地址', 'Host address');
 document.querySelector('[for=key]').textContent = text('配对码', 'Pairing code');
-document.querySelector('[for=password]').textContent = text('管理员密码', 'Admin password');
+document.querySelector('[for=username]').textContent = text('用户名', 'Username');
+document.querySelector('[for=password]').textContent = text('密码', 'Password');
 modeCode.textContent = text('配对码', 'Pairing code');
-modePassword.textContent = text('管理员密码', 'Admin password');
+modePassword.textContent = text('账号密码', 'Account');
 key.placeholder = text('配对码', 'Pairing code');
-password.placeholder = text('Host 管理员密码', 'Host admin password');
+username.placeholder = text('用户名（默认管理员可留空）', 'Username (optional for admin)');
+password.placeholder = text('密码', 'Password');
 connect.textContent = text('连接', 'Connect');
 const updateRetry = () => {
-  const retry = authMode === 'code' && canRetry();
+  const retry = canRetry();
   key.required = authMode === 'code' && !retry;
-  password.required = authMode === 'password';
-  key.placeholder = retry ? text('可留空以重新连接', 'Leave blank to reconnect') : text('配对码', 'Pairing code');
-  if (saved) connect.textContent = retry && !key.value ? text('重新连接', 'Reconnect') : text('重新配对', 'Pair again');
+  password.required = authMode === 'password' && !retry;
+  key.placeholder = authMode === 'code' && retry ? text('可留空以重新连接', 'Leave blank to reconnect') : text('配对码', 'Pairing code');
+  password.placeholder = authMode === 'password' && retry ? text('可留空以重新连接', 'Leave blank to reconnect') : text('密码', 'Password');
+  if (saved) {
+    const emptyCred = authMode === 'password' ? (!password.value && !username.value) : !key.value;
+    connect.textContent = retry && emptyCred ? text('重新连接', 'Reconnect') : text('重新配对', 'Pair again');
+  }
 };
 const setAuthMode = nextMode => {
-  authMode = nextMode === 'password' ? 'password' : 'code';
+  authMode = nextMode === 'code' ? 'code' : 'password';
   const isPassword = authMode === 'password';
   keyGroup.hidden = isPassword;
   passwordGroup.hidden = !isPassword;
   key.disabled = isPassword;
+  username.disabled = !isPassword;
   password.disabled = !isPassword;
   modeCode.classList?.toggle('active', !isPassword);
   modePassword.classList?.toggle('active', isPassword);
@@ -45,15 +53,17 @@ const setAuthMode = nextMode => {
   modePassword.setAttribute?.('aria-pressed', String(isPassword));
   updateRetry();
 };
-setAuthMode('code');
+setAuthMode('password');
 modeCode.addEventListener('click', () => { if (!connect.disabled) { setAuthMode('code'); key.focus?.(); } });
-modePassword.addEventListener('click', () => { if (!connect.disabled) { setAuthMode('password'); password.focus?.(); } });
+modePassword.addEventListener('click', () => { if (!connect.disabled) { setAuthMode('password'); username.focus?.(); } });
 tailcat.onchange = () => {
   server.type = tailcat.checked ? 'text' : 'url';
   server.placeholder = tailcat.checked ? 'tailcat://connect/…' : 'https://bot.example.com';
   updateRetry();
 };
 server.addEventListener('input', updateRetry);
+username.addEventListener('input', updateRetry);
+password.addEventListener('input', updateRetry);
 const tidyKey = () => { key.value = normalizePairingCode(key.value); updateRetry(); };
 key.addEventListener('input', event => { if (!event.isComposing) tidyKey(); });
 key.addEventListener('compositionend', tidyKey);
@@ -71,10 +81,12 @@ document.querySelector('#form').addEventListener('submit', async event => {
   connect.disabled = true; disconnect.disabled = true; modeCode.disabled = true; modePassword.disabled = true;
   status.textContent = text('正在连接…', 'Connecting…'); status.style.color = '#aaa';
   try {
+    const trimmedUsername = username.value.trim();
+    const isPasswordRetry = authMode === 'password' && canRetry() && !password.value && !trimmedUsername;
     const result = authMode === 'password'
-      ? await window.connection.pair(server.value, password.value, tailcat.checked, false, 'password')
-      : await window.connection.pair(server.value, key.value, tailcat.checked, canRetry() && !key.value);
-    if (!result.ok) throw new Error(result.error || text('连接失败，请检查地址和配对码后重试。', 'Could not connect. Check the address and code, then try again.'));
+      ? await window.connection.pair(server.value, password.value, tailcat.checked, isPasswordRetry, 'password', trimmedUsername)
+      : await window.connection.pair(server.value, key.value, tailcat.checked, canRetry() && !key.value, 'code');
+    if (!result.ok) throw new Error(result.error || text('连接失败，请检查地址和凭证后重试。', 'Could not connect. Check the address and credentials, then try again.'));
     key.value = ''; password.value = ''; status.textContent = text('已连接', 'Connected');
   } catch (error) { status.textContent = error?.message || text('连接失败，请重试。', 'Could not connect. Try again.'); status.style.color = '#f09b94'; }
   finally { connect.disabled = false; disconnect.disabled = false; modeCode.disabled = false; modePassword.disabled = false; }
@@ -83,7 +95,7 @@ disconnect.addEventListener('click', async () => {
   if (disconnect.disabled) return;
   connect.disabled = true; disconnect.disabled = true; modeCode.disabled = true; modePassword.disabled = true;
   try {
-    await window.connection.disconnect(); key.value = ''; password.value = ''; disconnect.hidden = true; saved = null; updateRetry();
+    await window.connection.disconnect(); key.value = ''; username.value = ''; password.value = ''; disconnect.hidden = true; saved = null; updateRetry();
     connect.textContent = text('连接', 'Connect'); status.textContent = text('已断开', 'Disconnected');
   } catch (error) { status.textContent = error?.message || text('连接失败，请重试。', 'Could not connect. Try again.'); status.style.color = '#f09b94'; }
   finally { connect.disabled = false; disconnect.disabled = false; modeCode.disabled = false; modePassword.disabled = false; }

@@ -639,7 +639,15 @@ ipcMain.handle('rokbot-local:pair', async (event, args) => {
         await verifyDevice(nextTransport.server, saved);
         if (config !== saved) throw new Error(localText('连接已更改，请重试。', 'Connection changed. Try again.'));
         next = { ...saved, ...nextTransport };
-      } else next = { ...await pair(nextTransport.server, mode === 'password' ? (args.password ?? args.key) : args.key, fetch, { tunneled: nextTransport.tailcat, mode }), ...nextTransport };
+      } else next = {
+        ...await pair(
+          nextTransport.server,
+          mode === 'password' ? (args.password ?? args.key) : args.key,
+          fetch,
+          { tunneled: nextTransport.tailcat, mode, username: typeof args.username === 'string' ? args.username : '' },
+        ),
+        ...nextTransport,
+      };
       await store.save(next);
     } catch (error) { if (!reuse) await nextTransport.close(); throw error; }
     disposeWorkspace(); if (!reuse) await transport?.close(); transport = nextTransport; config = next; connectionError = '';

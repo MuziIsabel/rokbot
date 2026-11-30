@@ -47,8 +47,10 @@ public class PairingActivity extends Activity {
 
     private EditText mHostInput;
     private EditText mCodeInput;
+    private EditText mUsernameInput;
     private EditText mPasswordInput;
     private TextView mCodeLabel;
+    private TextView mUsernameLabel;
     private TextView mPassLabel;
     private TextView mCodeModeBtn;
     private TextView mPassModeBtn;
@@ -60,7 +62,7 @@ public class PairingActivity extends Activity {
     private TextView mTailcatTabBtn;
     private View mScanRow;
     private boolean mTailcatMode = false;
-    private boolean mUsePasswordMode = false;
+    private boolean mUsePasswordMode = true;
     private boolean mEditingConnection = false;
     /** "添加新连接": full pairing while another connection stays saved in the history. */
     private boolean mAddingConnection = false;
@@ -105,7 +107,7 @@ public class PairingActivity extends Activity {
         mTailcatMode = Storage.isTailcatEnabled(this);
         if (savedInstanceState != null) {
             mTailcatMode = savedInstanceState.getBoolean("state_tailcat", mTailcatMode);
-            mUsePasswordMode = savedInstanceState.getBoolean("state_pwd_mode", false);
+            mUsePasswordMode = savedInstanceState.getBoolean("state_pwd_mode", true);
             mEditingConnection = savedInstanceState.getBoolean("state_editing", false);
             mDraftHost = savedInstanceState.getString("state_host");
             mDraftCode = savedInstanceState.getString("state_code");
@@ -601,6 +603,20 @@ public class PairingActivity extends Activity {
             authSeg.setPadding(UiChrome.dp(this, 4), UiChrome.dp(this, 4), UiChrome.dp(this, 4), UiChrome.dp(this, 4));
             authSeg.setBackground(UiChrome.roundRect(p.bgSurface2, UiChrome.dp(this, 14), p.border, UiChrome.dp(this, 1)));
 
+            mPassModeBtn = new TextView(this);
+            mPassModeBtn.setText(Localize.t(this, "账号密码", "Account"));
+            mPassModeBtn.setContentDescription("auth_mode_password_tab");
+            mPassModeBtn.setGravity(Gravity.CENTER);
+            mPassModeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            mPassModeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            mPassModeBtn.setPadding(0, UiChrome.dp(this, 9), 0, UiChrome.dp(this, 9));
+            mPassModeBtn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            mPassModeBtn.setOnClickListener(v -> {
+                mUsePasswordMode = true;
+                updateAuthModeTabs(p);
+            });
+            authSeg.addView(mPassModeBtn);
+
             mCodeModeBtn = new TextView(this);
             mCodeModeBtn.setText(Localize.t(this, "配对码", "Pairing code"));
             mCodeModeBtn.setContentDescription("auth_mode_code_tab");
@@ -614,21 +630,38 @@ public class PairingActivity extends Activity {
                 updateAuthModeTabs(p);
             });
             authSeg.addView(mCodeModeBtn);
-
-            mPassModeBtn = new TextView(this);
-            mPassModeBtn.setText(Localize.t(this, "管理员密码", "Admin password"));
-            mPassModeBtn.setContentDescription("auth_mode_password_tab");
-            mPassModeBtn.setGravity(Gravity.CENTER);
-            mPassModeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            mPassModeBtn.setTypeface(Typeface.DEFAULT_BOLD);
-            mPassModeBtn.setPadding(0, UiChrome.dp(this, 9), 0, UiChrome.dp(this, 9));
-            mPassModeBtn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            mPassModeBtn.setOnClickListener(v -> {
-                mUsePasswordMode = true;
-                updateAuthModeTabs(p);
-            });
-            authSeg.addView(mPassModeBtn);
             root.addView(authSeg);
+
+            mUsernameLabel = UiChrome.makeSectionLabel(this, Localize.t(this, "用户名", "Username"), p);
+            root.addView(mUsernameLabel);
+
+            mUsernameInput = new EditText(this);
+            UiChrome.styleEditText(mUsernameInput, p, this);
+            mUsernameInput.setSingleLine(true);
+            mUsernameInput.setHint(Localize.t(this, "用户名（默认管理员可留空）", "Username (optional for admin)"));
+            mUsernameInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            mUsernameInput.setImeOptions(EditorInfo.IME_ACTION_NEXT);
+            mUsernameInput.setContentDescription("username_input");
+            root.addView(mUsernameInput);
+
+            mPassLabel = UiChrome.makeSectionLabel(this, Localize.t(this, "密码", "Password"), p);
+            root.addView(mPassLabel);
+
+            mPasswordInput = new EditText(this);
+            UiChrome.styleEditText(mPasswordInput, p, this);
+            mPasswordInput.setSingleLine(true);
+            mPasswordInput.setHint(Localize.t(this, "输入密码", "Password"));
+            mPasswordInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            mPasswordInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+            mPasswordInput.setOnEditorActionListener((v, actionId, ev) -> {
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    attemptPairing();
+                    return true;
+                }
+                return false;
+            });
+            mPasswordInput.setContentDescription("admin_password_input");
+            root.addView(mPasswordInput);
 
             mCodeLabel = UiChrome.makeSectionLabel(this, Localize.t(this, "配对码", "Pairing code"), p);
             root.addView(mCodeLabel);
@@ -655,28 +688,14 @@ public class PairingActivity extends Activity {
             if (mDraftCode != null) {
                 mCodeInput.setText(mDraftCode);
                 mDraftCode = null;
-            } else if (intentCode != null && !intentCode.isEmpty()) mCodeInput.setText(intentCode);
-            else if (!preCode.isEmpty()) mCodeInput.setText(preCode);
+            } else if (intentCode != null && !intentCode.isEmpty()) {
+                mCodeInput.setText(intentCode);
+                mUsePasswordMode = false;
+            } else if (!preCode.isEmpty()) {
+                mCodeInput.setText(preCode);
+                mUsePasswordMode = false;
+            }
             root.addView(mCodeInput);
-
-            mPassLabel = UiChrome.makeSectionLabel(this, Localize.t(this, "管理员密码", "Admin password"), p);
-            root.addView(mPassLabel);
-
-            mPasswordInput = new EditText(this);
-            UiChrome.styleEditText(mPasswordInput, p, this);
-            mPasswordInput.setSingleLine(true);
-            mPasswordInput.setHint(Localize.t(this, "输入 Host 管理员密码", "Admin password"));
-            mPasswordInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-            mPasswordInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
-            mPasswordInput.setOnEditorActionListener((v, actionId, ev) -> {
-                if (actionId == EditorInfo.IME_ACTION_DONE) {
-                    attemptPairing();
-                    return true;
-                }
-                return false;
-            });
-            mPasswordInput.setContentDescription("admin_password_input");
-            root.addView(mPasswordInput);
 
             updateAuthModeTabs(p);
         }
@@ -748,6 +767,8 @@ public class PairingActivity extends Activity {
         }
         if (mCodeLabel != null) mCodeLabel.setVisibility(mUsePasswordMode ? View.GONE : View.VISIBLE);
         if (mCodeInput != null) mCodeInput.setVisibility(mUsePasswordMode ? View.GONE : View.VISIBLE);
+        if (mUsernameLabel != null) mUsernameLabel.setVisibility(mUsePasswordMode ? View.VISIBLE : View.GONE);
+        if (mUsernameInput != null) mUsernameInput.setVisibility(mUsePasswordMode ? View.VISIBLE : View.GONE);
         if (mPassLabel != null) mPassLabel.setVisibility(mUsePasswordMode ? View.VISIBLE : View.GONE);
         if (mPasswordInput != null) mPasswordInput.setVisibility(mUsePasswordMode ? View.VISIBLE : View.GONE);
     }
@@ -833,6 +854,8 @@ public class PairingActivity extends Activity {
         boolean useTc = mTailcatMode || TailcatManager.looksLikeTailcatInput(rawHost);
         String code = (mCodeInput != null && !mUsePasswordMode)
                 ? mCodeInput.getText().toString() : "";
+        String username = (mUsernameInput != null && mUsePasswordMode)
+                ? mUsernameInput.getText().toString().trim() : "";
         String password = (mPasswordInput != null && mUsePasswordMode)
                 ? mPasswordInput.getText().toString() : "";
 
@@ -895,7 +918,7 @@ public class PairingActivity extends Activity {
 
                 // Keep the connection we are leaving (with its latest token) in the history.
                 ConnectionHistory.recordCurrent(this);
-                HostApiClient.PairResult res = HostApiClient.pair(this, rawHost, code, password, useTc);
+                HostApiClient.PairResult res = HostApiClient.pair(this, rawHost, code, username, password, useTc);
                 if (res.tailcat) {
                     Storage.saveTailcatCredentials(this, res.token, res.canonicalAddress, res.deviceId, res.networkIdentity, res.reportedGatewayUrl);
                 } else {

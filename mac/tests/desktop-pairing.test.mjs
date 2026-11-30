@@ -45,8 +45,11 @@ async function formFixture(t, state, disconnect = async () => {}) {
     return fields.get(id);
   } };
   const window = { connection: { locale: 'en', status: async () => state, disconnect,
-    pair: async (address, code, tailcat, edit, mode) => {
-      requests.push(mode === undefined ? { address, code, tailcat, edit } : { address, code, tailcat, edit, mode });
+    pair: async (address, code, tailcat, edit, mode, username) => {
+      const entry = { address, code, tailcat, edit };
+      if (mode !== undefined) entry.mode = mode;
+      if (username !== undefined && username !== '') entry.username = username;
+      requests.push(entry);
       return { ok: true };
     } } };
   Object.assign(globalThis, { document, window });
@@ -61,6 +64,7 @@ async function formFixture(t, state, disconnect = async () => {}) {
 
 test('pairing form preserves an active IME composition and submits the entire normalized paste', async t => {
   const { fields, requests, submit } = await formFixture(t, {});
+  fields.get('#mode-code').dispatchEvent(new Event('click'));
   const field = fields.get('#key');
   const paste = '\uff41\uff42\uff43-\uff12\uff13\uff14';
   const html = await readFile(new URL('../clients/desktop/connect.html', import.meta.url), 'utf8');
@@ -72,7 +76,7 @@ test('pairing form preserves an active IME composition and submits the entire no
   assert.equal(field.value, key);
   fields.get('#server').value = server;
   await submit();
-  assert.deepEqual(requests, [{ address: server, code: key, tailcat: false, edit: false }]);
+  assert.deepEqual(requests, [{ address: server, code: key, tailcat: false, edit: false, mode: 'code' }]);
 });
 
 test('the pairing window can retry a saved transport without a new code or explicitly forget it', async t => {
@@ -80,6 +84,7 @@ test('the pairing window can retry a saved transport without a new code or expli
   const { fields, requests, submit } = await formFixture(t, { paired: true, connected: false, server, tailcat: true, error: 'offline' }, async () => {
     if (fail) throw new Error('fixture clear failed');
   });
+  fields.get('#mode-code').dispatchEvent(new Event('click'));
   assert.equal(fields.get('#disconnect').hidden, false);
   assert.equal(fields.get('#key').required, false);
   fields.get('#server').value = 'https://changed-fixture.invalid';
@@ -88,7 +93,7 @@ test('the pairing window can retry a saved transport without a new code or expli
   fields.get('#server').value = server;
   fields.get('#server').dispatchEvent(new Event('input'));
   await submit();
-  assert.deepEqual(requests, [{ address: server, code: '', tailcat: true, edit: true }]);
+  assert.deepEqual(requests, [{ address: server, code: '', tailcat: true, edit: true, mode: 'code' }]);
   fields.get('#key').value = key;
   await submit();
   assert.equal(requests[1].edit, false, 'an explicit new code performs a fresh pairing');
@@ -101,27 +106,44 @@ test('the pairing window can retry a saved transport without a new code or expli
   assert.equal(fields.get('#key').required, true);
 });
 
-test('password pairing sends exact Host admin password, validates input, and switches modes cleanly in connect.js', async t => {
+test('account password pairing sends username and password, defaults to account mode, and keeps pairing code secondary', async t => {
   const requests = [];
   const fetcher = async (url, options) => { requests.push({ url, body: JSON.parse(options.body) }); return reply(); };
-  await assert.rejects(connection.pair(server, '', fetcher, { mode: 'password' }), /admin password/i);
+  await assert.rejects(connection.pair(server, '', fetcher, { mode: 'password' }), /password/i);
   await assert.rejects(connection.pair(server, 'x'.repeat(129), fetcher, { mode: 'password' }), /too long/i);
+  await assert.rejects(connection.pair(server, 'secret123', fetcher, { mode: 'password', username: 'u'.repeat(65) }), /too long/i);
   assert.equal(requests.length, 0);
 
   const secret = 'Host Pass 123!';
   assert.deepEqual(await connection.pair(server, secret, fetcher, { mode: 'password' }), record);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].body.password, secret);
+  assert.equal('username' in requests[0].body, false);
   assert.equal('pairingKey' in requests[0].body, false);
+
+  const userReply = { id: 'u_alice', username: 'alice', displayName: 'Alice', role: 'member' };
+  const memberFetcher = async (url, options) => {
+    requests.push({ url, body: JSON.parse(options.body) });
+    return reply({ user: userReply });
+  };
+  assert.deepEqual(
+    await connection.pair(server, secret, memberFetcher, { mode: 'password', username: '  alice  ' }),
+    { ...record, user: userReply },
+  );
+  assert.equal(requests[1].body.username, 'alice');
+  assert.equal(requests[1].body.password, secret);
+
+  await assert.rejects(connection.pair(server, secret, async () => new Response('bad', { status: 401 }), { mode: 'password', username: 'alice' }), /username or password/i);
   await assert.rejects(connection.pair(server, secret, async () => new Response('bad', { status: 401 }), { mode: 'password' }), /incorrect/i);
   await assert.rejects(connection.pair(server, secret, async () => new Response('slow down', { status: 429 }), { mode: 'password' }), /too many/i);
   await assert.rejects(connection.pair(server, secret, async () => Response.json({ error: 'Not initialized' }, { status: 409 }), { mode: 'password' }), /Not initialized/);
 
   const { fields, requests: formRequests, submit } = await formFixture(t, { paired: true, connected: false, server, tailcat: false });
-  assert.equal(fields.get('#key-group').hidden, false);
-  assert.equal(fields.get('#password-group').hidden, true);
-  assert.equal(fields.get('#key').disabled, false);
-  assert.equal(fields.get('#password').disabled, true);
+  assert.equal(fields.get('#password-group').hidden, false, 'account/password mode must be the default primary path');
+  assert.equal(fields.get('#key-group').hidden, true);
+  assert.equal(fields.get('#password').disabled, false);
+  assert.equal(fields.get('#username').disabled, false);
+  assert.equal(fields.get('#key').disabled, true);
   assert.equal(fields.get('#server').type, 'url');
   fields.get('#tailcat').checked = true;
   fields.get('#tailcat').onchange();
@@ -130,24 +152,26 @@ test('password pairing sends exact Host admin password, validates input, and swi
   fields.get('#tailcat').onchange();
   assert.equal(fields.get('#server').type, 'url');
 
+  fields.get('#username').value = 'alice';
+  fields.get('#password').value = secret;
+  await submit();
+  assert.deepEqual(formRequests, [{ address: server, code: secret, tailcat: false, edit: false, mode: 'password', username: 'alice' }]);
+  assert.equal(fields.get('#password').value, '');
+
+  fields.get('#mode-code').dispatchEvent(new Event('click'));
+  assert.equal(fields.get('#key-group').hidden, false);
+  assert.equal(fields.get('#password-group').hidden, true);
+  assert.equal(fields.get('#key').disabled, false);
+  assert.equal(fields.get('#password').disabled, true);
+  assert.equal(fields.get('#username').disabled, true);
+  assert.equal(fields.get('#key').required, false, 'switching to code mode supports canRetry reconnect behavior');
+
   fields.get('#key').value = 'AB1';
   fields.get('#mode-password').dispatchEvent(new Event('click'));
   assert.equal(fields.get('#key-group').hidden, true);
   assert.equal(fields.get('#password-group').hidden, false);
   assert.equal(fields.get('#key').disabled, true, 'hidden partial pairing code must be disabled so HTML5 pattern validation does not block password submit');
   assert.equal(fields.get('#password').disabled, false);
-  assert.equal(fields.get('#key').required, false);
-  assert.equal(fields.get('#password').required, true);
-  fields.get('#password').value = secret;
-  await submit();
-  assert.deepEqual(formRequests, [{ address: server, code: secret, tailcat: false, edit: false, mode: 'password' }]);
-  assert.equal(fields.get('#password').value, '');
-  fields.get('#mode-code').dispatchEvent(new Event('click'));
-  assert.equal(fields.get('#key-group').hidden, false);
-  assert.equal(fields.get('#password-group').hidden, true);
-  assert.equal(fields.get('#key').disabled, false);
-  assert.equal(fields.get('#password').disabled, true);
-  assert.equal(fields.get('#key').required, false, 'switching back to code mode restores canRetry reconnect behavior');
 });
 
 test('a saved device may retry its original origin or tunnel, never a different Host or transport', () => {

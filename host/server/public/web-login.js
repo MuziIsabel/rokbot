@@ -53,15 +53,16 @@ code.addEventListener('input', () => { if (!message.hidden) say(''); });
 form.addEventListener('submit', async event => {
   event.preventDefault();
   if (composing) return;
-  const credential = buildWebPairCredential(code.value);
-  if (!credential) { say(t('请输入 6 位配对码或管理员密码。')); code.focus(); return; }
+  const username = $('#web-username')?.value?.trim() || '';
+  const credential = username
+    ? (code.value ? { username, password: code.value } : null)
+    : buildWebPairCredential(code.value);
+  if (!credential) { say(t('请输入账号密码或 6 位配对码。')); code.focus(); return; }
   $('.auth-talk').classList.add('pending');
   $('#web-submit').disabled = true;
   try {
-    const username = $('#web-username')?.value?.trim() || '';
     await call('/web/api/pair', {
       ...credential,
-      ...(username && credential.password !== undefined ? { username } : {}),
       deviceName: deviceName(),
       clientDeviceId: persistentClientDeviceId('web'),
     });

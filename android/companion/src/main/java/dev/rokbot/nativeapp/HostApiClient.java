@@ -183,17 +183,22 @@ public class HostApiClient {
     }
 
     public static PairResult pair(Context context, String rawAddress, String pairingKey, String password) throws Exception {
-        return pair(context, rawAddress, pairingKey, password, TailcatManager.looksLikeTailcatInput(rawAddress));
+        return pair(context, rawAddress, pairingKey, "", password, TailcatManager.looksLikeTailcatInput(rawAddress));
     }
 
     public static PairResult pair(Context context, String rawAddress, String pairingKey, String password, boolean isTailcat) throws Exception {
+        return pair(context, rawAddress, pairingKey, "", password, isTailcat);
+    }
+
+    public static PairResult pair(Context context, String rawAddress, String pairingKey, String username, String password, boolean isTailcat) throws Exception {
         String trimmedKey = halfWidth(pairingKey).toUpperCase(Locale.US);
+        String trimmedUsername = username != null ? username.trim() : "";
         boolean byPassword = password != null && !password.isEmpty();
 
         if (byPassword && !trimmedKey.isEmpty()) {
             throw new ApiException(400, Localize.t(context,
-                    "请只填写配对码或管理员密码其中之一。",
-                    "Provide either a pairing code or admin password, not both."));
+                    "请只填写配对码或账号密码其中之一。",
+                    "Provide either a pairing code or account password, not both."));
         }
         JSONObject payload = new JSONObject();
         payload.put("deviceName", deviceName(context));
@@ -202,8 +207,14 @@ public class HostApiClient {
         payload.put("clientDeviceId", clientDeviceId(context));
         payload.put("bundleId", context.getPackageName());
         if (byPassword) {
+            if (trimmedUsername.length() > 64) {
+                throw new ApiException(400, Localize.t(context, "用户名过长。", "Username is too long."));
+            }
             if (password.length() > 128) {
-                throw new ApiException(400, Localize.t(context, "管理员密码过长。", "Admin password too long."));
+                throw new ApiException(400, Localize.t(context, "密码过长。", "Password is too long."));
+            }
+            if (!trimmedUsername.isEmpty()) {
+                payload.put("username", trimmedUsername);
             }
             payload.put("password", password);
         } else {
@@ -244,7 +255,9 @@ public class HostApiClient {
                 if (msg.isEmpty()) {
                     if (res.code == 401) {
                         msg = byPassword
-                                ? Localize.t(context, "管理员密码不正确。", "Admin password is incorrect.")
+                                ? (!trimmedUsername.isEmpty()
+                                    ? Localize.t(context, "用户名或密码不正确。", "Username or password is incorrect.")
+                                    : Localize.t(context, "密码不正确。", "Password is incorrect."))
                                 : Localize.t(context, "配对码无效或已过期。", "Pairing code is invalid or expired.");
                     } else if (res.code == 429) {
                         msg = Localize.t(context, "尝试次数过多，请稍后再试。", "Too many attempts. Try again later.");

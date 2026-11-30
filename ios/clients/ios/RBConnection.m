@@ -81,6 +81,7 @@ static UIViewController *RBTop(void) {
 @interface RBPairController : UIViewController <NSURLSessionTaskDelegate>
 @property(nonatomic, strong) UITextField *address;
 @property(nonatomic, strong) RBSegmentControl *authMode;
+@property(nonatomic, strong) UITextField *username;
 @property(nonatomic, strong) UITextField *key;
 @property(nonatomic, strong) UILabel *status;
 @property(nonatomic, strong) UIButton *connect;
@@ -461,7 +462,7 @@ BOOL RBShowRequiredPairing(void) {
   [icon.heightAnchor constraintEqualToConstant:52].active = YES;
   UILabel *heading = [self label:connected ? RBProfileHostName() : RBL(@"连接你的 RokBot", @"Connect your RokBot") size:28 weight:UIFontWeightBold];
   heading.textAlignment = NSTextAlignmentCenter;
-  UILabel *subtitle = [self label:connected ? (RBNetworkEnabled() ? RBL(@"已连接 · Tailcat", @"Connected · Tailcat") : RBL(@"已连接", @"Connected")) : (self.editingConnection ? RBL(@"编辑连接", @"Edit connection") : RBL(@"地址与配对码", @"Host address and pairing code")) size:15 weight:UIFontWeightRegular];
+  UILabel *subtitle = [self label:connected ? (RBNetworkEnabled() ? RBL(@"已连接 · Tailcat", @"Connected · Tailcat") : RBL(@"已连接", @"Connected")) : (self.editingConnection ? RBL(@"编辑连接", @"Edit connection") : RBL(@"地址与账号密码", @"Host address and account")) size:15 weight:UIFontWeightRegular];
   self.networkLabel = subtitle;
   [self updateNetworkState];
   subtitle.textColor = UIColor.secondaryLabelColor; subtitle.textAlignment = NSTextAlignmentCenter;
@@ -595,19 +596,23 @@ BOOL RBShowRequiredPairing(void) {
   [self networkChanged];
   self.address.accessibilityIdentifier = @"rokbot.host.address";
   self.authMode = [[RBSegmentControl alloc] initWithItems:@[
-    RBL(@"配对码", @"Pairing Code"),
-    RBL(@"管理员密码", @"Admin Password")
+    RBL(@"账号密码", @"Account"),
+    RBL(@"配对码", @"Pairing Code")
   ]];
   self.authMode.selectedSegmentIndex = 0;
   self.authMode.accessibilityIdentifier = @"rokbot.host.auth-mode";
   self.authMode.hidden = self.editingConnection;
   [self.authMode addTarget:self action:@selector(authModeChanged) forControlEvents:UIControlEventValueChanged];
-  self.key = [self field:RBL(@"配对码", @"Pairing code") secure:NO];
+  self.username = [self field:RBL(@"用户名（默认管理员可留空）", @"Username (optional for admin)") secure:NO];
+  self.username.accessibilityIdentifier = @"rokbot.host.username";
+  self.username.textContentType = UITextContentTypeUsername;
+  self.username.hidden = self.editingConnection;
+  self.key = [self field:RBL(@"密码", @"Password") secure:YES];
   self.key.accessibilityIdentifier = @"rokbot.host.pairing-key";
-  self.key.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
-  self.key.font = [UIFont monospacedSystemFontOfSize:20 weight:UIFontWeightMedium];
-  self.key.textContentType = UITextContentTypeOneTimeCode;
-  UIStackView *fields = [[UIStackView alloc] initWithArrangedSubviews:@[self.address, self.authMode, self.key]];
+  self.key.autocapitalizationType = UITextAutocapitalizationTypeNone;
+  self.key.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+  self.key.textContentType = UITextContentTypePassword;
+  UIStackView *fields = [[UIStackView alloc] initWithArrangedSubviews:@[self.address, self.authMode, self.username, self.key]];
   fields.axis = UILayoutConstraintAxisVertical; fields.spacing = 12;
   self.key.hidden = self.editingConnection;
   [stack addArrangedSubview:fields];
@@ -634,10 +639,11 @@ BOOL RBShowRequiredPairing(void) {
 - (void)openAvatarStyle { RBShowAvatarStyleFrom(self); }
 - (void)openUpdater { RBShowUpdaterFrom(self); }
 - (void)authModeChanged {
-  BOOL passwordMode = (self.authMode.selectedSegmentIndex == 1);
+  BOOL passwordMode = (self.authMode.selectedSegmentIndex == 0);
   self.key.text = @"";
+  self.username.hidden = self.editingConnection || !passwordMode;
   if (passwordMode) {
-    self.key.placeholder = RBL(@"管理员密码", @"Admin password");
+    self.key.placeholder = RBL(@"密码", @"Password");
     self.key.secureTextEntry = YES;
     self.key.autocapitalizationType = UITextAutocapitalizationTypeNone;
     self.key.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
@@ -729,13 +735,15 @@ BOOL RBShowRequiredPairing(void) {
   NSString *base = RBNetworkPrepare(address, self.tailcat.on, &networkError);
   if (!base) { [self fail:networkError.localizedDescription]; return; }
   if (self.editingConnection) { [self updateConnection:base]; return; }
-  BOOL passwordMode = (self.authMode.selectedSegmentIndex == 1);
+  BOOL passwordMode = (self.authMode.selectedSegmentIndex == 0);
+  NSString *trimmedUsername = [(self.username.text ?: @"")
+      stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
   NSString *rawKey = self.key.text ?: @"";
   NSString *key = passwordMode
       ? rawKey
       : [rawKey stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
   if (!key.length) {
-    [self fail:passwordMode ? RBL(@"请输入管理员密码。", @"Enter the admin password.")
+    [self fail:passwordMode ? RBL(@"请输入密码。", @"Enter your password.")
                             : RBL(@"请输入配对码。", @"Enter a pairing code.")];
     return;
   }
@@ -759,10 +767,13 @@ BOOL RBShowRequiredPairing(void) {
   NSString *bundleId = NSBundle.mainBundle.bundleIdentifier;
   if (bundleId.length)
     pairBody[@"bundleId"] = bundleId;
-  if (passwordMode)
+  if (passwordMode) {
+    if (trimmedUsername.length)
+      pairBody[@"username"] = trimmedUsername;
     pairBody[@"password"] = key;
-  else
+  } else {
     pairBody[@"pairingKey"] = key;
+  }
   request.HTTPBody = [NSJSONSerialization dataWithJSONObject:pairBody options:0 error:nil];
   [self.pairSession invalidateAndCancel];
   NSURLSessionConfiguration *sessionConfig =
@@ -800,7 +811,9 @@ BOOL RBShowRequiredPairing(void) {
                       [strong fail:serverError];
                     } else if (status == 401) {
                       [strong fail:passwordMode
-                                       ? RBL(@"管理员密码不正确。", @"Admin password is incorrect.")
+                                       ? (trimmedUsername.length
+                                              ? RBL(@"用户名或密码不正确。", @"Username or password is incorrect.")
+                                              : RBL(@"密码不正确。", @"Password is incorrect."))
                                        : RBL(@"配对码无效或已过期。", @"Pairing code is invalid or expired.")];
                     } else if (status == 403) {
                       [strong fail:RBL(@"当前设备无权配对。", @"Pairing was denied by Host.")];
