@@ -2,25 +2,20 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile, cp, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
-const ORIGINAL_APPLY_LOOP = `async runApplyLoop(ctx) {
-    if (this.isApplying || this.isStopped) return;
-    this.isApplying = true;
-    try {
-      let attempt2 = 0;
-      while (this.appliedGeneration < this.desiredGeneration && !this.isStopped) {
-        const generation = this.desiredGeneration;
-        try {
-          await this.applyToBox(ctx, {
-            env: buildBoxSecretsEnv(effectiveBoxSecrets(this.desired)),
-            replace: true
-          });
-          this.appliedGeneration = generation;
-          this.lastAppliedAtMs = Date.now();
-          attempt2 = 0;
-          this.notifyApplied();
-        } catch (error64) {`;
+// The recovered Host libraries are generated from whatever Box baseline the recipe pins, so the
+// surrounding statements drift between baselines (7891cb0 interleaves `boxLosses` bookkeeping with
+// the apply call). Anchor on the semantics we depend on instead of a frozen copy of the upstream
+// method, so a new baseline does not take the whole Host down at boot.
+const APPLY_LOOP_START = '  async runApplyLoop(ctx) {\n';
+// Whatever public method follows runApplyLoop in the shipped library; the slice stops there so the
+// rewritten loop never swallows its neighbour.
+const APPLY_LOOP_NEXT_METHOD = /\n  [A-Za-z_$][\w$]*\(/;const APPLY_LOOP_UNPATCHED_PROBE = 'this.isApplying || this.isStopped) return;';
+const APPLY_LOOP_PATCHED_PROBE = 'box secrets: applied ';
+const APPLY_LOOP_APPLY_CALL = '.applyToBox(ctx, {';
 
-const PATCHED_APPLY_LOOP = `async runApplyLoop(ctx) {
+const PATCHED_APPLY_LOOP = `  async runApplyLoop(ctx) {
+    // Box secrets must not be silently dropped when a snapshot lands mid-apply: remember the
+    // request and run one more pass instead of returning while a newer generation is pending.
     if (this.isStopped) return;
     if (this.isApplying) {
       this.needsReapply = true;
@@ -51,14 +46,7 @@ const PATCHED_APPLY_LOOP = `async runApplyLoop(ctx) {
           }
           attempt2 = 0;
           this.notifyApplied();
-        } catch (error64) {`;
-
-const ORIGINAL_APPLY_FINALLY = `    } finally {
-      this.isApplying = false;
-      this.notifyApplied();
-    }
-  }
-  notifyApplied() {`;
+`;
 
 const PATCHED_APPLY_FINALLY = `    } finally {
       this.isApplying = false;
@@ -69,7 +57,28 @@ const PATCHED_APPLY_FINALLY = `    } finally {
       }
     }
   }
-  notifyApplied() {`;
+`;
+
+function spliceApplyLoop(source) {
+  const start = source.indexOf(APPLY_LOOP_START);
+  // The method ends at the next sibling class method, whatever its name or signature is.
+  const nextMethod = start < 0 ? null : APPLY_LOOP_NEXT_METHOD.exec(source.slice(start + APPLY_LOOP_START.length));
+  const end = nextMethod ? start + APPLY_LOOP_START.length + nextMethod.index : -1;
+  if (start < 0 || end < 0) return null;
+  // The error-handling remainder of the original loop (retry policy, BoxEnvironmentSyncUnsupported
+  // bail-out) is baseline-specific upstream logic; keep it verbatim from the first failure path on.
+  const tail = source.slice(start, end);
+  const tailStart = tail.indexOf('        } catch (error64) {');
+  const tailFinally = tail.lastIndexOf('    } finally {');
+  if (tailStart < 0 || tailFinally < tailStart) return null;
+  return (
+    source.slice(0, start) +
+    PATCHED_APPLY_LOOP +
+    tail.slice(tailStart, tailFinally) +
+    PATCHED_APPLY_FINALLY +
+    source.slice(end + 1)
+  );
+}
 
 const ORIGINAL_TRANSPORT_BASE = `    baseUrl: process.env.ROKBOT_EXECUTION_URL
       ? process.env.ROKBOT_EXECUTION_URL + (endpoint.port === 1339 ? '/windows' : '/exec')
@@ -89,13 +98,17 @@ async function replaceOnceOrAll(filePath, original, patched, { already, label, a
   return { filePath, label, status: 'patched' };
 }
 
-async function patchBoxSecretsApplyLoop(libraryPath) {
+export async function patchBoxSecretsApplyLoop(libraryPath) {
   const source = await readFile(libraryPath, 'utf8');
-  if (source.includes('box secrets: applied ') && source.includes('this.needsReapply'))
+  if (source.includes(APPLY_LOOP_PATCHED_PROBE) && source.includes('this.needsReapply'))
     return { filePath: libraryPath, label: 'box-secrets-apply-loop', status: 'already-patched' };
-  if (!source.includes(ORIGINAL_APPLY_LOOP) || !source.includes(ORIGINAL_APPLY_FINALLY))
-    throw new Error('Could not patch BoxSecretsApplier.runApplyLoop in the recovered Host library');
-  await writeFile(libraryPath, source.replace(ORIGINAL_APPLY_LOOP, PATCHED_APPLY_LOOP).replace(ORIGINAL_APPLY_FINALLY, PATCHED_APPLY_FINALLY));
+  const patched = spliceApplyLoop(source);
+  if (patched === null || !patched.includes(APPLY_LOOP_APPLY_CALL) || !patched.includes('this.needsReapply'))
+    throw new Error(
+      'Could not patch BoxSecretsApplier.runApplyLoop in the recovered Host library: '
+      + 'no single runApplyLoop method that calls applyToBox(ctx, ...) was found',
+    );
+  await writeFile(libraryPath, patched);
   return { filePath: libraryPath, label: 'box-secrets-apply-loop', status: 'patched' };
 }
 
