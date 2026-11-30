@@ -367,6 +367,54 @@ public final class GatewayEndpointRouter {
     /** The only photo kind the Host profile stores (GROK_BOT_USER_PROFILE_PHOTO_KIND_SELFIE). */
     public static final String USER_PROFILE_SELFIE_KIND = "GROK_BOT_USER_PROFILE_PHOTO_KIND_SELFIE";
 
+    /** Routine Webhook credential RPC alias emitted by patched AutomationsService.webhookCredential. */
+    public static final String WEBHOOK_CREDENTIAL_ALIAS_PATH = "/api/webhookCredential";
+    public static final String WEBHOOK_CREDENTIAL_HOST_PATH = "/api/getAutomationWebhookCredential";
+
+    public static boolean isWebhookCredentialAliasPath(String path) {
+        return WEBHOOK_CREDENTIAL_ALIAS_PATH.equals(path);
+    }
+
+    /** Rewrites a direct Host /api/webhookCredential URL to /api/getAutomationWebhookCredential while preserving origin, query, and fragment. */
+    public static String rewriteWebhookCredentialUrl(String fullUrl) {
+        if (fullUrl == null || fullUrl.isEmpty()) return null;
+        try {
+            URI uri = URI.create(fullUrl);
+            if (!WEBHOOK_CREDENTIAL_ALIAS_PATH.equals(uri.getRawPath())) return null;
+            String rawQuery = uri.getRawQuery();
+            String rawFragment = uri.getRawFragment();
+            StringBuilder sb = new StringBuilder();
+            if (uri.getScheme() != null) sb.append(uri.getScheme()).append("://");
+            if (uri.getRawAuthority() != null) sb.append(uri.getRawAuthority());
+            sb.append(WEBHOOK_CREDENTIAL_HOST_PATH);
+            if (rawQuery != null) sb.append('?').append(rawQuery);
+            if (rawFragment != null) sb.append('#').append(rawFragment);
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Normalizes { agentId | id, automationId } -> { id, automationId } for Host /api/getAutomationWebhookCredential. */
+    public static byte[] normalizeWebhookCredentialBody(byte[] raw) {
+        JSONObject input = parseJsonObject(raw);
+        if (input == null) return null;
+        String id = input.optString("id", "").trim();
+        if (id.isEmpty()) id = input.optString("agentId", "").trim();
+        String automationId = input.optString("automationId", "").trim();
+        if (id.isEmpty() || id.length() > 256 || automationId.isEmpty() || automationId.length() > 256) {
+            return null;
+        }
+        try {
+            JSONObject output = new JSONObject();
+            output.put("id", id);
+            output.put("automationId", automationId);
+            return output.toString().getBytes(StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     /** -> the Host's user-profile-photo.mjs path for this RPC, or null for any other path. */
     public static String rewriteUserProfilePath(String path) {
         if (USER_PROFILE_RPC.equals(path)) return "/local/profile";
@@ -401,6 +449,9 @@ public final class GatewayEndpointRouter {
         }
         if (AVATAR_IMAGE_RPC.equals(path)) {
             return "/local/avatar/generate";
+        }
+        if (WEBHOOK_CREDENTIAL_ALIAS_PATH.equals(path)) {
+            return WEBHOOK_CREDENTIAL_HOST_PATH;
         }
         String appIntentMethod = getAppIntentMethod(path);
         if (appIntentMethod != null) {

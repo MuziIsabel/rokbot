@@ -20,6 +20,7 @@ public final class R8OkHttpInterceptor126 implements Tl.w {
     private static final int MAX_VOICE_REQ_BYTES = 16384;
     private static final long MAX_APP_INTENT_BYTES = 4L * 1024L * 1024L;
     private static final long MAX_SHARING_BYTES = 8192L;
+    private static final long MAX_WEBHOOK_CREDENTIAL_BYTES = 8192L;
     /** Account avatar: a PNG the client rendered (data URL, ~4/3 of the bytes) for user-profile.json. */
     private static final long MAX_PROFILE_PHOTO_BYTES = 3L * 1024L * 1024L;
 
@@ -79,10 +80,12 @@ public final class R8OkHttpInterceptor126 implements Tl.w {
                     && GatewayEndpointRouter.getAppIntentMethod(path) != null;
             boolean isDashboard = "POST".equals(httpMethod)
                     && GatewayEndpointRouter.getDashboardMethod(path) != null;
+            boolean isWebhookCredential = "POST".equals(httpMethod)
+                    && GatewayEndpointRouter.isWebhookCredentialAliasPath(path);
             boolean isUserProfile = GatewayEndpointRouter.rewriteUserProfilePath(path) != null;
 
             String token = Storage.getToken(mContext);
-            if ((isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile) && (token == null || token.isEmpty())) {
+            if ((isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential) && (token == null || token.isEmpty())) {
                 return jsonErrorResponse(request, 401, Localize.t(mContext, "未连接 Host。", "Not connected"));
             }
             // Auto-review switch preference reads: a paired Host has no team or cloud-agent settings.
@@ -180,6 +183,14 @@ public final class R8OkHttpInterceptor126 implements Tl.w {
                     if (input == null) input = new JSONObject();
                     newReq.g("POST", createJsonRequestBody(input.toString()));
                     newReq.e("Content-Type", "application/json");
+                } else if (isWebhookCredential) {
+                    byte[] credBody = GatewayEndpointRouter.normalizeWebhookCredentialBody(
+                            readRequestBodyBytes(request.a(), MAX_WEBHOOK_CREDENTIAL_BYTES));
+                    if (credBody == null) {
+                        return jsonErrorResponse(request, 400, "Invalid webhook credential request");
+                    }
+                    newReq.g("POST", createJsonRequestBody(new String(credBody, StandardCharsets.UTF_8)));
+                    newReq.e("Content-Type", "application/json");
                 } else if (isUserProfile) {
                     if (GatewayEndpointRouter.USER_PROFILE_RPC.equals(path)) {
                         // Reading the profile: no request body, the Host's JSON comes back.
@@ -256,7 +267,7 @@ public final class R8OkHttpInterceptor126 implements Tl.w {
                 }
                 return resp;
             }
-            if (isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile) {
+            if (isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential) {
                 return jsonErrorResponse(request, 401, Localize.t(mContext, "未连接 Host。", "Not connected"));
             }
         }
@@ -274,6 +285,21 @@ public final class R8OkHttpInterceptor126 implements Tl.w {
                 boolean modified = false;
                 if (rewrittenTailcatUrl != null) {
                     directReq.m(rewrittenTailcatUrl);
+                    modified = true;
+                }
+                if ("POST".equals(httpMethod) && GatewayEndpointRouter.isWebhookCredentialAliasPath(path)) {
+                    byte[] credBody = GatewayEndpointRouter.normalizeWebhookCredentialBody(
+                            readRequestBodyBytes(request.a(), MAX_WEBHOOK_CREDENTIAL_BYTES));
+                    if (credBody == null) {
+                        return jsonErrorResponse(request, 400, "Invalid webhook credential request");
+                    }
+                    String baseTargetUrl = rewrittenTailcatUrl != null ? rewrittenTailcatUrl : fullUrl;
+                    String rewrittenWebhookUrl = GatewayEndpointRouter.rewriteWebhookCredentialUrl(baseTargetUrl);
+                    if (rewrittenWebhookUrl != null) {
+                        directReq.m(rewrittenWebhookUrl);
+                    }
+                    directReq.g("POST", createJsonRequestBody(new String(credBody, StandardCharsets.UTF_8)));
+                    directReq.e("Content-Type", "application/json");
                     modified = true;
                 }
                 String auth = request.h("Authorization");

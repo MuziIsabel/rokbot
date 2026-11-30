@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import { patchHermesBundleSafely, synthesizeHermesBytecode } from '../patchers/hermes.mjs';
 import {
-  applyConnectionEntry, applyHomeBarBell, applyListSortEdits, applySettingsMenu, applySettingsRebrand, listSortEdits,
+  applyConnectionEntry, applyHomeBarBell, applyListSortEdits, applyRoutineWebhook, applySettingsMenu, applySettingsRebrand, listSortEdits,
   rebrandPinnedHermesResources,
 } from '../patchers/hermes-settings.mjs';
 import { entryBytes, readZip } from '../patchers/signing.mjs';
@@ -127,16 +127,20 @@ test(
       assert.deepEqual([...buf.subarray(30976710, 30976718)], [0x94, 0x0a, 0xaf, 0xb6, 0x02, 0x00, 0x00, 0x7e]);
       assert.deepEqual([...buf.subarray(30981669, 30981673)], [0xd3, 0x47, 0x2b, 0x2b]);
     }
-    // rokbot.3b header bell: only the template carries it; exactly SearchButton + HomeScreen +7489 change.
+    // rokbot.3b header bell + routine webhook: only the template carries them.
     assert.equal(paired.settingsRebrand.homeBell.applied, true, paired.settingsRebrand.homeBell.reason);
     assert.equal(paired.settingsRebrand.homeBell.edits.length, 2);
+    assert.equal(paired.settingsRebrand.routineWebhook.applied, true, paired.settingsRebrand.routineWebhook.reason);
     const templateConn = applySettingsMenu(applyConnectionEntry(applySettingsRebrand(plain.gatewayTemplateHbc).buffer).buffer).buffer;
-    const bellRanges = diffRanges(templateConn, paired.gatewayTemplateHbc);
+    const templateBell = applyHomeBarBell(templateConn);
+    assert.equal(templateBell.applied, true, templateBell.reason);
+    const bellRanges = diffRanges(templateConn, templateBell.buffer);
     assert.equal(bellRanges.length, 3, JSON.stringify(bellRanges));
-    assert.deepEqual(bellRanges[2], [paired.gatewayTemplateHbc.length - 20, 20]);
+    assert.deepEqual(bellRanges[2], [templateBell.buffer.length - 20, 20]);
     assert.ok(bellRanges[0][1] <= 36 && bellRanges[1][1] <= 263, JSON.stringify(bellRanges));
-    assert.ok(applyHomeBarBell(templateConn).buffer.equals(paired.gatewayTemplateHbc));
+    assert.ok(applyRoutineWebhook(templateBell.buffer).buffer.equals(paired.gatewayTemplateHbc));
     assert.equal(applyHomeBarBell(paired.gatewayTemplateHbc).applied, false, 'not applied twice');
+    assert.equal(applyRoutineWebhook(paired.gatewayTemplateHbc).applied, false, 'routineWebhook not applied twice');
     assert.equal(applyHomeBarBell(rebrandOnly.buffer).applied, false, 'needs the connection entry no-op first');
     // listSort in the JSON (rokbot.5b): the live arrangement, always applied to the paired bundle
     // with one titles set; behaviour is checked in list-groups.test.mjs.
@@ -201,7 +205,7 @@ test(
     assert.equal(applyConnectionEntry(unpaired.buffer).applied, false);
     assert.equal(applySettingsMenu(unpaired.buffer).applied, false);
 
-    // Paired mode on 1.27.0: header bell + listSortEdits + synthesis.
+    // Paired mode on 1.27.0: header bell + routine webhook + listSortEdits + synthesis.
     const paired = patchHermesBundleSafely(orig, { host: 'http://127.0.0.1:18080', token: 'tok-abc', versionCode: 3283 });
     assert.equal(paired.mode, 'bytepatch-hbc-synthesized');
     assert.equal(paired.settingsRebrand.applied, true);
@@ -209,6 +213,7 @@ test(
     assert.equal(paired.settingsRebrand.settingsMenu.applied, true);
     assert.equal(paired.settingsRebrand.homeBell.applied, true, paired.settingsRebrand.homeBell.reason);
     assert.equal(paired.settingsRebrand.homeBell.edits.length, 2);
+    assert.equal(paired.settingsRebrand.routineWebhook.applied, true, paired.settingsRebrand.routineWebhook.reason);
     const meta = JSON.parse(paired.gatewayTemplateJson.toString('utf8'));
     assert.equal(meta.templateSha256, crypto.createHash('sha256').update(paired.gatewayTemplateHbc).digest('hex'));
     assert.equal(meta.bodyOffset, 41996148);
@@ -217,8 +222,11 @@ test(
     assert.ok(footerOk(paired.buffer));
 
     const templateConn = applySettingsMenu(applyConnectionEntry(applySettingsRebrand(plain.gatewayTemplateHbc).buffer).buffer).buffer;
-    assert.ok(applyHomeBarBell(templateConn).buffer.equals(paired.gatewayTemplateHbc));
+    const templateBell = applyHomeBarBell(templateConn);
+    assert.equal(templateBell.applied, true, templateBell.reason);
+    assert.ok(applyRoutineWebhook(templateBell.buffer).buffer.equals(paired.gatewayTemplateHbc));
     assert.equal(applyHomeBarBell(paired.gatewayTemplateHbc).applied, false, 'not applied twice');
+    assert.equal(applyRoutineWebhook(paired.gatewayTemplateHbc).applied, false, 'routineWebhook not applied twice');
     assert.equal(applyHomeBarBell(rebrandOnly.buffer).applied, false, 'needs connection entry first');
 
     assert.equal(meta.listSort.live, 1);

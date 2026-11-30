@@ -2148,6 +2148,86 @@ export const HOME_BELL = { labelOff: HOME_BELL_LABEL_OFF, labelOn: HOME_BELL_LAB
 export const CONNECTION_ENTRY_LABELS = { zh: CONNECTION_LABEL_ZH, enSuffix: CONNECTION_LABEL_EN_SUFFIX };
 
 /**
+ * Enables the Routine detail Webhook group (URL / Secret / Header) when paired with a
+ * self-hosted Host by rewriting AutomationsService.webhookCredential's inner generator
+ * (`?anon_0_webhookCredential`) in place so it routes via `this.gateway.call("webhookCredential", arg)`
+ * instead of gating on `this.source.kind === "server" && this.routes.isServerRouted(arg.agentId)`.
+ */
+export function applyRoutineWebhook(hbcBuffer) {
+  const skip = reason => ({ buffer: hbcBuffer, applied: false, reason, edits: [] });
+  const L = parseLayout(hbcBuffer);
+  if (!L) return skip('not a supported HBC v98 bundle');
+
+  const wantStrings = [
+    '?anon_0_webhookCredential',
+    'source',
+    'kind',
+    'routes',
+    'isServerRouted',
+    'agentId',
+    'webhookCredential',
+    'gateway',
+    'call',
+  ];
+  const ids = findStringIds(hbcBuffer, L, new Set(wantStrings));
+  const sid = {};
+  for (const name of wantStrings) {
+    const list = ids.get(name);
+    if (!list || list.length !== 1) return skip(`string ${name} not uniquely resolved`);
+    sid[name] = list[0];
+  }
+  for (const shortKey of ['source', 'kind', 'routes', 'agentId', 'call']) {
+    if (sid[shortKey] > 0xff) return skip(`string ${shortKey} exceeds uint8 operand`);
+  }
+  for (const u16Key of ['isServerRouted', 'webhookCredential', 'gateway']) {
+    if (sid[u16Key] > 0xffff) return skip(`string ${u16Key} exceeds uint16 operand`);
+  }
+
+  const fns = findFunctions(hbcBuffer, L, new Map([[sid['?anon_0_webhookCredential'], 'fn']])).get('fn') || [];
+  const candidates = fns.filter(f => f.size === 484);
+  if (candidates.length !== 1) return skip(`?anon_0_webhookCredential (484B) not uniquely resolved (${candidates.length})`);
+  const fn = candidates[0];
+
+  const origBytes = Buffer.from([
+    68, 12, 11, 2, sid.source,                                  // @260 GetByIdShort r12, r11, 2, "source"
+    68, 14, 12, 3, sid.kind,                                    // @265 GetByIdShort r14, r12, 3, "kind"
+    213, 70, 14, 8,                                             // @270 JStrictNotEqual +70, r14, r8 ("server")
+    68, 15, 11, 4, sid.routes,                                  // @274 GetByIdShort r15, r11, 4, "routes"
+    69, 14, 15, 5, ...u16le(sid.isServerRouted),                // @279 GetById r14, r15, 5, "isServerRouted"
+    68, 11, 13, 6, sid.agentId,                                 // @285 GetByIdShort r11, r13, 6, "agentId"
+    110, 11, 14, 15, 11,                                        // @290 Call2 r11, r14, r15, r11
+    178, 45, 11,                                                // @295 JmpFalse +45, r11
+    57, 1, 5, 5,                                                // @298 StoreNPToEnvironment r1, 5, r5
+    69, 11, 12, 7, ...u16le(sid.webhookCredential),             // @302 GetById r11, r12, 7, "webhookCredential"
+    110, 12, 11, 12, 13,                                        // @308 Call2 r12, r11, r12, r13
+  ]);
+  const actual = hbcBuffer.subarray(fn.offset + 260, fn.offset + 313);
+  if (!actual.equals(origBytes)) return skip('?anon_0_webhookCredential @260..@313 bytes mismatch');
+
+  const patchedBytes = Buffer.from([
+    69, 12, 11, 2, ...u16le(sid.gateway),                       // @260 GetById r12, r11, 2, "gateway"
+    178, 74, 12,                                                // @266 JmpFalse +74, r12 (-> @340 return undefined)
+    68, 11, 12, 3, sid.call,                                    // @269 GetByIdShort r11, r12, 3, "call"
+    144, 14, ...u16le(sid.webhookCredential),                   // @274 LoadConstString r14, "webhookCredential"
+    57, 1, 5, 5,                                                // @278 StoreNPToEnvironment r1, 5, r5 (tryState=1)
+    111, 12, 11, 12, 14, 13,                                    // @282 Call3 r12, r11, r12, r14, r13
+    174, 25,                                                    // @288 Jmp +25 (-> @313 yield r12)
+    ...new Array(23).fill(OP.AsyncBreakCheck),                  // @290..@313 padding
+  ]);
+
+  const buf = Buffer.from(hbcBuffer);
+  patchedBytes.copy(buf, fn.offset + 260);
+  const sha1 = crypto.createHash('sha1').update(buf.subarray(0, buf.length - 20)).digest();
+  sha1.copy(buf, buf.length - 20);
+  return {
+    buffer: buf,
+    applied: true,
+    reason: 'AutomationsService.webhookCredential routed via gateway.call',
+    edits: ['AutomationsService.webhookCredential: gateway.call("webhookCredential", arg)'],
+  };
+}
+
+/**
  * Rebrands the pinned recipe outputs (unpaired.hbc + gateway-template.hbc) and
  * keeps gateway-template.json's templateSha256 in sync so the on-device
  * HermesPatcher accepts the patched template. Also adds the rokbot.3
@@ -2177,7 +2257,9 @@ export function rebrandPinnedHermesResources(pinned) {
   const templateBase = menuApplied ? templateMenu.buffer : templateConn.buffer;
   // The header bell only matters in the paired bundle (generated from the template).
   const templateBell = connApplied ? applyHomeBarBell(templateBase) : { applied: false, reason: 'connection entry not applied', edits: [] };
-  const templateOut = connApplied ? (templateBell.applied ? templateBell.buffer : templateBase) : template.buffer;
+  const templateBellOut = connApplied ? (templateBell.applied ? templateBell.buffer : templateBase) : template.buffer;
+  const templateWebhook = applyRoutineWebhook(templateBellOut);
+  const templateOut = templateWebhook.applied ? templateWebhook.buffer : templateBellOut;
   const live = connApplied && templateBell.applied ? listSortEdits(templateOut) : null;
 
   const oldSha = pinned.gatewayMeta.templateSha256;
@@ -2222,6 +2304,7 @@ export function rebrandPinnedHermesResources(pinned) {
         edits: menuApplied ? unpairedMenu.edits : [],
       },
       homeBell: { applied: templateBell.applied, reason: templateBell.reason, edits: templateBell.edits },
+      routineWebhook: { applied: templateWebhook.applied, reason: templateWebhook.reason, edits: templateWebhook.edits },
       listSort: { available: Boolean(live), live: Boolean(live), edits: live ? live.edits.length : 0, modules: live ? live.modules : null },
     },
   };
