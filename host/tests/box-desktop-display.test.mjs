@@ -18,9 +18,9 @@ import test from 'node:test';
 import { createExecutionGateway, createViewerRouter } from '../deploy/execution-gateway.mjs';
 import { ExecutionNode } from '../server/execution-node.mjs';
 import {
-  DesktopDisplayResolver, IMAGE_DISPLAY_PORT, PROBE_COMMAND, SHARED_NOVNC_PORT, displayNumberOf, displayQuery,
-  displayToken, isNovncResponse, novncPageUrl, parseProbeOutput, resolveSessionDisplay, selectionTokenFor,
-  socketPath, withDisplayQuery,
+  DesktopDisplayResolver, IMAGE_DISPLAY_PORT, PROBE_COMMAND, SHARED_NOVNC_PORT, discoverDisplaysByUpgrade,
+  discoveryQuery, displayNumberOf, displayQuery, displayToken, isNovncResponse, novncPageUrl, parseProbeOutput,
+  resolveSessionDisplay, selectionTokenFor, socketPath, withDisplayQuery,
 } from '../runtime/box-desktop-display.mjs';
 
 const okResponse = (server = 'WebSockify Python/3.13.5') => ({
@@ -217,6 +217,8 @@ test('resolver falls back to the configured :1 target and says so', async () => 
 });
 
 test('a resolver that cannot read the box at all also marks the fallback', async () => {
+  // No Exec (:probe throws) and no discovery transport: the resolver says so and falls back. With a
+  // discovery transport present but empty, see the built-in-box tests below (#92).
   const resolver = new DesktopDisplayResolver({
     slot: 'desktop', origin: 'http://box:6081',
     probe: async () => { throw new Error('Exec answered HTTP 502'); },
@@ -225,7 +227,7 @@ test('a resolver that cannot read the box at all also marks the fallback', async
   const { target, state } = await resolver.resolve();
   assert.equal(target, 'http://box:6081');
   assert.equal(state.fallback, true);
-  assert.match(state.reason, /HTTP 502/);
+  assert.match(state.reason, /no discovery transport/);
 });
 
 test('the resolver checks ?token=N before switching and keeps the last display when it goes away', async () => {
@@ -718,5 +720,107 @@ test('the shipped compose files point both viewer slots at the box token noVNC (
     assert.match(text, /^\s+ROKBOT_VNC_URL: \$\{ROKBOT_VNC_URL:-http:\/\/box:6081\}$/m, `${file}: desktop slot must default to 6081`);
     assert.match(text, /^\s+ROKBOT_FORK_VNC_URL: \$\{ROKBOT_FORK_VNC_URL:-http:\/\/box:6081\}$/m, `${file}: fork slot must default to 6081`);
     assert.doesNotMatch(text, /ROKBOT_VNC_URL: http:\/\/box:6080/m, `${file}: 6080 is the fixed :1 noVNC and ignores the token`);
+  }
+});
+
+// --- Issue #92: a built-in box has no execution node ----------------------------------------------
+// The default deployment runs Host and box as two containers on one network: there is no execution
+// node, so /proc cannot be read over Exec. The viewer must still select the session display, and the
+// shared websockify answers which token it accepts, so the Host offers one upgrade per candidate.
+
+test('a built-in box resolves the display the shared websockify accepts, not the configured origin', async () => {
+  const asked = [];
+  const resolver = new DesktopDisplayResolver({
+    slot: 'desktop', origin: `http://box:${SHARED_NOVNC_PORT}`,
+    probe: async () => { throw new Error('execution node is not active'); },
+    discover: async () => {
+      // Newest first: the discovery transport answers with displays high to low.
+      return [5, 2];
+    },
+    fetchImpl: async () => okResponse(), log: silent,
+  });
+  const view = await resolver.resolve();
+  assert.equal(view.target, `http://box:${SHARED_NOVNC_PORT}`);
+  assert.equal(view.query, 'token=5', 'the newest session display selects the token');
+  assert.equal(view.state.display, 5);
+  assert.equal(view.state.source, 'session');
+  assert.equal(view.state.fallback, false);
+  assert.deepEqual(asked, [], 'the page check runs against the shared noVNC itself');
+});
+
+test('discovery stops at the newest display the shared websockify accepts', async () => {
+  // Only the newest accepted display is shown, and the viewer takes one upgrade per candidate from
+  // the top down, so the scan ends at the first 101 instead of probing all ~60 candidates.
+  const seen = [];
+  const displays = await discoverDisplaysByUpgrade(async display => {
+    seen.push(display);
+    return display === 2 || display === 7 ? 101 : null;
+  }, { first: 2, last: 7 });
+  assert.deepEqual(displays, [7]);
+  assert.deepEqual(seen, [7], 'healthy sessions answer immediately; no further upgrades are sent');
+  assert.equal(discoveryQuery(displays), 'token=7');
+  assert.equal(discoveryQuery([]), '', 'no display: nothing is selected');
+  // Scanning only happens while nothing accepts the token, and then it walks every candidate.
+  const walks = [];
+  const none = await discoverDisplaysByUpgrade(async display => { walks.push(display); return null; }, { first: 2, last: 5 });
+  assert.deepEqual(none, []);
+  assert.deepEqual(walks, [5, 4, 3, 2], 'newest to oldest');
+  // A transport that hangs or throws is not a display.
+  const rejects = await discoverDisplaysByUpgrade(async display => display === 3 ? 101 : Promise.reject(new Error('timeout')), { first: 2, last: 3 });
+  assert.deepEqual(rejects, [3]);
+});
+
+test('a built-in box with no session display reports it instead of claiming one', async () => {
+  const resolver = new DesktopDisplayResolver({
+    slot: 'desktop', origin: `http://box:${SHARED_NOVNC_PORT}`,
+    probe: async () => { throw new Error('execution node is not active'); },
+    discover: async () => [], fetchImpl: async () => okResponse(), log: silent,
+  });
+  const view = await resolver.resolve();
+  assert.equal(view.query, '');
+  assert.equal(view.state.fallback, true);
+  assert.equal(view.state.source, 'configured');
+});
+
+test('a built-in box pointing at the image noVNC (6080) is told the token never reaches a session', async () => {
+  const resolver = new DesktopDisplayResolver({
+    slot: 'desktop', origin: `http://box:${IMAGE_DISPLAY_PORT}`,
+    probe: async () => { throw new Error('execution node is not active'); },
+    discover: async () => [4], fetchImpl: async () => okResponse(), log: silent,
+  });
+  const view = await resolver.resolve();
+  assert.equal(view.query, '', '6080 ignores the token, so none is claimed');
+  assert.match(view.state.reason, new RegExp(String(SHARED_NOVNC_PORT)));
+});
+
+test('an execution node keeps reading /proc, so the built-in discovery never runs for it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'exec-node-'));
+  try {
+    await writeFile(join(dir, 'execution-active.json'), JSON.stringify({
+      revision: 'r1', pid: 1, config: { enabled: true, url: 'http://node.internal:9000', token: 'x'.repeat(32) }, appliedAt: 'now',
+    }));
+    const node = await new ExecutionNode(dir, { boxViewerOrigin: `http://box:${SHARED_NOVNC_PORT}` }).load();
+    assert.equal(node.builtinViewerOrigin(), null, 'an active execution node is not a built-in box');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+  const dir2 = await mkdtemp(join(tmpdir(), 'exec-node-'));
+  try {
+    await writeFile(join(dir2, 'execution-active.json'), JSON.stringify({ revision: '', pid: 1, config: { enabled: false }, appliedAt: 'now' }));
+    const node = await new ExecutionNode(dir2, { boxViewerOrigin: `http://box:${SHARED_NOVNC_PORT}/vnc.html`, builtinBox: true }).load();
+    assert.equal(node.builtinViewerOrigin(), `http://box:${SHARED_NOVNC_PORT}`, 'a built-in box resolves against the shared noVNC origin');
+    // Without the flag (a Host forwarded to a foreign noVNC) nothing is probed with guessed tokens.
+    const unmarked = await new ExecutionNode(dir2, { boxViewerOrigin: `http://box:${SHARED_NOVNC_PORT}`, builtinBox: false }).load();
+    assert.equal(unmarked.builtinViewerOrigin(), null, 'discovery only runs for the image deployment');
+  } finally {
+    await rm(dir2, { recursive: true, force: true });
+  }
+  const dir3 = await mkdtemp(join(tmpdir(), 'exec-node-'));
+  try {
+    await writeFile(join(dir3, 'execution-active.json'), JSON.stringify({ revision: '', pid: 1, config: { enabled: false }, appliedAt: 'now' }));
+    const node = await new ExecutionNode(dir3, {}).load();
+    assert.equal(node.builtinViewerOrigin(), null, 'without a viewer origin nothing is resolved');
+  } finally {
+    await rm(dir3, { recursive: true, force: true });
   }
 });

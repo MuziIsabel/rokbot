@@ -47,6 +47,10 @@ services:
       # 6080 is the image's own noVNC: fixed to :1, no token plugin, ?token=N ignored (issue #61).
       ROKBOT_VNC_URL: ${ROKBOT_VNC_URL:-http://box:6081}
       ROKBOT_FORK_VNC_URL: ${ROKBOT_FORK_VNC_URL:-http://box:6081}
+      # This Host runs beside the box it forwards to, so a built-in box resolves the session display
+      # itself (issue #92): it asks the shared noVNC which token it accepts. Unset for a Host that
+      # only proxies a foreign noVNC, where the tokens are not the Host's to guess.
+      ROKBOT_BOX_BUILTIN: "1"
       ROKBOT_DEFAULT_MACHINE_ID: ${ROKBOT_DEFAULT_MACHINE_ID:-}
       ROKBOT_ALLOW_DEVICE_MODEL_CONFIG: ${ROKBOT_ALLOW_DEVICE_MODEL_CONFIG:-1}
       ROKBOT_TTS_ENDPOINT: ${ROKBOT_TTS_ENDPOINT:-}

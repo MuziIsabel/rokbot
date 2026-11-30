@@ -42,10 +42,31 @@ const DISPLAY_REFRESH_MS = 5_000;
 /** After a failed refresh, retry promptly: the session desktop appears a moment after the image's :1. */
 const DISPLAY_RETRY_MS = 15_000;
 export class ExecutionNode {
-  constructor(dataDir, { network } = {}) {
+  constructor(dataDir, { network, boxViewerOrigin, builtinBox = false } = {}) {
     this.dataDir = dataDir;
     this.network = network;
     this.store = new JsonStore(join(dataDir, 'execution-node.json'), { version: 1, revision: '', config: validateExecutionNode({}) });
+    // A built-in box (the default deployment) has no execution node: both containers share a network
+    // and the Host reaches the box's shared noVNC directly. The origin it would resolve against is
+    // handed in by index.mjs from ROKBOT_VNC_URL, so the built-in box resolves its session display
+    // the same way an execution node does (issue #92).
+    this.boxViewerOrigin = boxViewerOrigin ?? null;
+    this.builtinBox = builtinBox === true;
+  }
+  /**
+   * The viewer origin to resolve a built-in box's display against, or null when this is not one.
+   * Only the image deployment enables it (`ROKBOT_BOX_BUILTIN`, set by both compose files): there the
+   * Host always runs beside the box it forwards to. Any other Host without an execution node keeps the
+   * old behaviour, so a viewer proxy to a foreign noVNC is never probed with guessed tokens.
+   */
+  builtinViewerOrigin() {
+    if (this.active()?.config?.enabled) return null;
+    if (this.boxViewerOrigin === null || this.boxViewerOrigin === undefined) return null;
+    if (!this.builtinBox) return null;
+    try {
+      const url = new URL(this.boxViewerOrigin);
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
+    } catch { return null; }
   }
   async load() { await this.store.load(); return this; }
   active() {
@@ -90,9 +111,11 @@ export class ExecutionNode {
    * checks) is never reported as a session.
    */
   async viewerTarget(slot) {
-    const active = this.active(); if (!active?.config?.enabled) return null;
+    const active = this.active();
+    const builtin = active?.config?.enabled ? null : this.builtinViewerOrigin();
+    if (!active?.config?.enabled && !builtin) return null;
     // A configured viewer URL may carry a display selection from an older Host; the resolver builds it.
-    const origin = new URL(active.config.url);
+    const origin = new URL(builtin ?? active.config.url);
     origin.search = '';
     if (origin.protocol !== 'http:' && origin.protocol !== 'https:') return null;
     if (!this.viewers) this.viewers = new Map();
@@ -102,6 +125,8 @@ export class ExecutionNode {
         slot,
         origin: origin.origin,
         probe: () => this.probeViewerSession(),
+        // Only a built-in box has no Exec: it asks the shared websockify which token it accepts.
+        discover: builtin ? origin => this.discoverBuiltinViewer(origin) : undefined,
         fetchImpl: fetch,
         ttlMs: DISPLAY_REFRESH_MS,
         retryAfterMs: DISPLAY_RETRY_MS,
@@ -158,6 +183,23 @@ export class ExecutionNode {
       .map(frame => Buffer.from(frame.event.value?.data ?? [], frame.event.value?.encoding ?? 'base64').toString('utf8')).join('');
     return { result: { case: 'success', value: { exitCode: 0, stdout } } };
   }
+  /**
+   * Displays the built-in box's shared websockify accepts, read over its own socket (issue #92).
+   * A built-in box has no Exec daemon to read /proc from, but the shared noVNC selects a display
+   * only by the token it is asked for and refuses an unknown one, so offering one WebSocket upgrade
+   * per candidate display tells the Host exactly which displays exist. Nothing is bypassed: the
+   * token stays required up front, and only the Host's own selection query is filled in from what
+   * the box accepted. Runs newest-first and stops at the first accepted display.
+   */
+  async discoverBuiltinViewer(origin) {
+    const { discoverDisplaysByUpgrade, probeWebsocketUpgrade } = await import('../runtime/box-desktop-display.mjs');
+    const url = new URL(origin);
+    return discoverDisplaysByUpgrade(display => probeWebsocketUpgrade({
+      host: url.hostname, port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)), secure: url.protocol === 'https:',
+      display, timeoutMs: 2_500,
+    }));
+  }
+
   viewerStatePath() { return join(this.dataDir, 'vnc-viewer-state.json'); }
   /** Last displays that answered as noVNC, written once so a restarted Host does not forget them. */
   async readRememberedViewers() {

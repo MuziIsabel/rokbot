@@ -339,7 +339,11 @@ export async function createSelfHostServer(options = {}) {
   const skills = await new Skills(dataDir, { hostDataDir }).load();
   await provisionTeachSkill(skills);
   const network = await new TailcatNetwork(dataDir, options.tailcatOptions).load();
-  const executionNode = await new ExecutionNode(dataDir, { network }).load();
+  // A built-in box has no execution node (issue #92): the viewer's display is resolved against the
+  // shared noVNC named by ROKBOT_VNC_URL, the same origin the desktop slot already forwards to.
+  const executionNode = await new ExecutionNode(dataDir, { network,
+    boxViewerOrigin: targets.desktop.origin,
+    builtinBox: /^(1|true|yes|on)$/i.test(String(process.env.ROKBOT_BOX_BUILTIN ?? '')) }).load();
   const profile = await new Profile(dataDir).load();
   const userProfilePhoto = new UserProfilePhoto({ profile, origin: request => requestOrigin(request) });
   const connectors = await new Connectors(dataDir, {

@@ -197,6 +197,74 @@ function count(value) {
 }
 
 /** Parse the probe's stdout; throws when the box answered with anything other than the report. */
+/**
+ * Displays a shared websockify can reach right now, read over its own socket instead of Exec
+ * (issue #92: a built-in box has no execution node, so the /proc probe never runs and the viewer is
+ * forwarded without a token). The shared noVNC selects a display only by the token it is asked for,
+ * and refuses an unknown one, so each candidate token is offered one WebSocket upgrade and kept when
+ * it answers 101. Nothing here trusts a client supplied token: the Host decides the display and the
+ * answer is only used to fill in its own selection query.
+ *
+ * `upgrade` is the transport (`(token) => Promise<number|null>` of the HTTP status, 101 when the
+ * socket was accepted); the caller owns sockets and timeouts. Returns displays high to low, so a
+ * newer session wins as the /proc path already prefers.
+ */
+export const DISCOVERY_FIRST_DISPLAY = 2;
+export const DISCOVERY_MAX_DISPLAY = 63;
+
+export async function discoverDisplaysByUpgrade(upgrade, { first = DISCOVERY_FIRST_DISPLAY, last = DISCOVERY_MAX_DISPLAY } = {}) {
+  const found = [];
+  const from = Math.min(last, DISCOVERY_MAX_DISPLAY), to = Math.max(first, DISCOVERY_FIRST_DISPLAY);
+  for (let display = from; display >= to; display--) {
+    const status = await upgrade(display).catch(() => null);
+    if (status === 101) {
+      found.push(display);
+      // The viewer shows the newest session display and nothing else, so one accepted token answers
+      // the question. Probing every candidate would be ~60 upgrades per refresh against the box.
+      break;
+    }
+  }
+  return found.sort((a, b) => b - a);
+}
+
+/**
+ * One WebSocket upgrade against the shared websockify for `display`, resolved to its HTTP status
+ * (101 accepted, anything else refused). The socket is destroyed either way and never carries a
+ * payload: the upgrade answer alone says whether that token selects a live desktop.
+ */
+export async function probeWebsocketUpgrade({ host, port, secure = false, display, timeoutMs = 2_500, origin } = {}) {
+  const transport = secure ? await import('node:https') : await import('node:http');
+  const key = Buffer.from(`${display}:${Math.random()}`).toString('base64').slice(0, 22) + '==';
+  const originHeader = origin ?? `${secure ? 'https' : 'http'}://${host}${port && port !== (secure ? 443 : 80) ? `:${port}` : ''}`;
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = status => {
+      if (settled) return;
+      settled = true;
+      request.destroy();
+      resolve(status);
+    };
+    const request = transport.request({
+      host, port, method: 'GET', path: `/websockify?token=${display}`, timeout: timeoutMs,
+      headers: { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13',
+        'sec-websocket-key': key, origin: originHeader },
+    }, response => {
+      response.resume();
+      finish(response.statusCode ?? null);
+    });
+    request.on('upgrade', response => finish(response.statusCode === 101 ? 101 : response.statusCode ?? null));
+    request.on('error', () => finish(null));
+    request.on('timeout', () => finish(null));
+    request.end();
+  });
+}
+
+/** The query that shows the newest display a discovery found, or '' when it found none. */
+export function discoveryQuery(displays) {
+  const newest = Array.isArray(displays) && displays.length ? displays[0] : null;
+  return Number.isInteger(newest) ? displayQuery(newest) : '';
+}
+
 export function parseProbeOutput(execResult) {
   if (execResult?.result?.case !== 'success') throw new Error('probe did not run');
   const { exitCode, stdout } = execResult.result.value ?? {};
@@ -237,11 +305,14 @@ function configuredState(origin, reason, checkedAt) {
  * there is no per-display port, only the shared websockify that reads the token.
  */
 export class DesktopDisplayResolver {
-  constructor({ slot, origin, probe, fetchImpl = globalThis.fetch, log = console.warn,
+  constructor({ slot, origin, probe, discover, fetchImpl = globalThis.fetch, log = console.warn,
     ttlMs = 10_000, retryAfterMs = 30_000, lastSeen = null, now = Date.now } = {}) {
     this.slot = slot;
     this.origin = origin;
     this.probe = probe;
+    // Where Exec is unavailable (a built-in box), the shared websockify is asked directly. Returns
+    // the displays whose token it accepts, newest first; undefined when the caller has no transport.
+    this.discover = discover;
     this.fetchImpl = fetchImpl;
     this.log = log;
     this.ttlMs = ttlMs;
@@ -273,6 +344,13 @@ export class DesktopDisplayResolver {
 
   view() {
     return { target: this.current.target, query: this.current.query ?? '', state: this.state() };
+  }
+
+  /** Displays the shared websockify accepts a token for, via this.discover (undefined when unset). */
+  async discoverSessions() {
+    if (typeof this.discover !== 'function') throw new Error('no discovery transport');
+    const displays = await this.discover(this.origin);
+    return { displays: Array.isArray(displays) ? displays.filter(Number.isInteger).sort((a, b) => b - a) : [] };
   }
 
   /** Current viewer target; a failed refresh keeps the last answer and marks it as fallback. */
@@ -316,7 +394,30 @@ export class DesktopDisplayResolver {
     try {
       entries = parseProbeOutput(await this.probe());
     } catch (error) {
-      return this.fallback(`无法读取执行桌面里的会话显示（${error?.message ?? 'probe failed'}）`);
+      // No Exec (a built-in box): ask the shared websockify which token it accepts. The token it
+      // answers is exactly the one the viewer needs, so the display is chosen here, not by hand.
+      const discovered = await this.discoverSessions().catch(problem => ({ reason: problem?.message ?? 'discovery failed' }));
+      if (discovered?.displays?.length) {
+        const query = discoveryQuery(discovered.displays);
+        const target = this.origin;
+        if (portOf(target) === IMAGE_DISPLAY_PORT) {
+          return this.fallback(`共享 noVNC 的地址指向 ${IMAGE_DISPLAY_PORT}（镜像固定的 :1、忽略 token），`
+            + `会话显示 :${discovered.displays[0]} 无法显示；ROKBOT_VNC_URL 应指向 token 实例 ${SHARED_NOVNC_PORT}`);
+        }
+        if (!query) {
+          return this.fallback(`共享 noVNC 只认领了显示 :1（镜像自检用），没有会话显示`);
+        }
+        this.cached = { at: this.now(), ok: true };
+        if (this.slot === 'desktop') this.lastSeen = { display: discovered.displays[0], at: checkedAt };
+        this.current = { target, display: discovered.displays[0], query, novncPort: portOf(target), source: 'session', fallback: false, reason: null, checkedAt };
+        const shown = `${target}${query}`;
+        if (this.previousTarget !== shown) {
+          if (this.previousTarget) this.log(`[vnc] ${this.slot} viewer target moved to ${shown} (session display :${discovered.displays[0]}, discovered over the shared noVNC)`);
+          this.previousTarget = shown;
+        }
+        return this.view();
+      }
+      return this.fallback(`无法读取执行桌面里的会话显示（${discovered?.reason ?? error?.message ?? 'probe failed'}）`);
     }
     const session = resolveSessionDisplay(entries);
     if (!session) {
