@@ -5,6 +5,7 @@ import { createHarnessModelErrorMapper } from './model-errors.mjs';
 import { observeModelFetch } from './model-observation.mjs';
 import { startLocalNotifications } from './host-notifications.mjs';
 import { startLocalAutoReview } from './host-auto-review.mjs';
+import { createAutoApproveGate, createAutoApproveStore } from './auto-approve-rules.mjs';
 import { localTemplates } from './host-local-profile.mjs';
 import { createModelRouter } from './model-router.mjs';
 import { recordUsage } from './usage-ledger.mjs';
@@ -211,11 +212,21 @@ export function createExtensionStarter(library, modelConfig) {
     inference: () => createInference(modelConfig, library, services),
     mcp: context => startLocalHostMcp(context, library, { nativeEnabled: () => capabilities.get().macComputer,
       permission: () => apis.get('local-tool-permission') }),
-    'auto-review': context => startLocalAutoReview(context, library, modelConfig, {
-      auth: apis.get('auth'),
-      settings: apis.get('settings'),
-      telemetry: apis.get('telemetry'),
-    }),
+    'auto-review': context => {
+      // Auto-approve rules (#85): stored in auto-approve-rules.json in the Host data directory,
+      // default mode 'off' — no rule approves anything until the operator turns it on.
+      const dataDir = context.deps?.dataDir ?? extensionDir;
+      const autoApprove = createAutoApproveGate({
+        store: createAutoApproveStore({ dataDir, log: message => host.log(message) }),
+        log: message => host.log(message),
+      });
+      return startLocalAutoReview(context, library, modelConfig, {
+        auth: apis.get('auth'),
+        settings: apis.get('settings'),
+        telemetry: apis.get('telemetry'),
+        autoApprove,
+      });
+    },
     ...(process.env.ROKBOT_NOTIFICATION_URL ?? process.env.GROKBOT_NOTIFICATION_URL
       ? { notifications: context => startLocalNotifications(context, library) } : {}),
   };

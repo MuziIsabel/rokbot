@@ -163,6 +163,10 @@ export function createLocalClassifier(config, library, { fetchImpl = globalThis.
 
 export function startLocalAutoReview(context, library, config, deps = {}) {
   const auth = deps.auth ?? context.deps?.auth;
+  // The auto-approve gate (auto-approve-rules.mjs) is optional: without a rule store (or with mode
+  // 'off', its default) every controller behaves exactly as before. The extension passes the
+  // operator's store in (host-extensions.mjs); it is published as `autoApprove` for the admin API.
+  const autoApprove = deps.autoApprove ?? null;
   const settings = deps.settings ?? context.deps?.settings;
   const telemetry = deps.telemetry ?? context.deps?.telemetry;
   const transcript = deps.transcript ?? context.deps?.transcript;
@@ -196,7 +200,9 @@ export function startLocalAutoReview(context, library, config, deps = {}) {
     ? Number(process.env.ROKBOT_AUTO_REVIEW_APPROVAL_TTL_MS) : AUTO_REVIEW_APPROVAL_TTL_MS;
   service.createController = options => createAutoReviewController({
     hostGeneration, ttlMs, log: message => context.host.log(message), ...options, registry: approvals,
+    autoApprove: options?.autoApprove ?? autoApprove,
   });
+  if (autoApprove) service.autoApprove = autoApprove;
   if (typeof service.stop === 'function') {
     context.onStop(() => service.stop());
   }
@@ -285,9 +291,15 @@ export function createApprovalRegistry() {
  * The runner's `autoReviewController`. `postCard(message)` appends the send-message card and
  * resolves its entry id; `settleCard({ entryId, requestId, status })` rewrites its status;
  * `setAwaiting(state | null)` raises the Bot's "needs you" state (list badge, push).
+ *
+ * `autoApprove` (the auto-review extension's AutoApproveGate, auto-approve-rules.mjs) may answer
+ * before a card is posted: `settle()` returns { action: 'approve', ruleId } to approve at once,
+ * { action: 'log', ruleId } to post the card with an `autoApproveHint`, or { action: 'hold' } to
+ * leave everything as it was. It also remembers a card answered with "always". With the default
+ * null the controller behaves exactly as before.
  */
 export function createAutoReviewController({ agentId, registry, postCard, settleCard, setAwaiting = () => {},
-  log = () => {}, hostGeneration = randomUUID(), ttlMs = AUTO_REVIEW_APPROVAL_TTL_MS, now = Date.now }) {
+  log = () => {}, hostGeneration = randomUUID(), ttlMs = AUTO_REVIEW_APPROVAL_TTL_MS, now = Date.now, autoApprove = null }) {
   const pending = new Map(); // requestId -> card
   const shown = new Map(); // toolCallId -> { reason, fingerprint, approved, cause }
   const remember = (toolCallId, record) => {
@@ -333,15 +345,36 @@ export function createAutoReviewController({ agentId, registry, postCard, settle
       if (request.signal?.aborted) return { approved: false, reason: unansweredReason('cancelled') };
       const others = [...pending.values()].filter(card => card.toolCallId !== request.toolCallId);
       if (others.length > 0) return { approved: false, reason: PENDING_APPROVAL_REASON };
+      // The operator's auto-approve policy (auto-approve-rules.mjs) answers first: `approve`
+      // settles the call without creating a card; `log` adds a hint to the card below; with
+      // nothing configured (or mode 'off') the answer is `hold` and this is exactly the card the
+      // code below has always posted.
+      // The card's id is minted first so the audit line and the card name the same request.
       const requestId = randomUUID();
+      const settled = autoApprove ? await autoApprove.settle({ ...request, requestId, agentId: request.agentId ?? agentId }) : null;
+      if (settled?.action === 'approve') {
+        // Recorded as the runner expects of a card a person approved (finish() does the same).
+        remember(request.toolCallId, { reason: request.reason, fingerprint: request.fingerprint, approved: true,
+          approvedFingerprint: request.fingerprint });
+        return { approved: true };
+      }
       const approval = cardApprovalOf(request, requestId, now(), ttlMs);
+      if (settled?.action === 'log') approval.autoApproveHint = settled.ruleId;
       let resolve;
       const decided = new Promise(r => { resolve = r; });
       const card = { requestId, agentId, toolCallId: request.toolCallId, fingerprint: request.fingerprint,
         surface: request.surface, approval, resolve, done: false };
-      card.settle = resolution => finish(card, resolution === 'denied'
-        ? { status: 'denied', decision: { approved: false, reason: USER_DECLINED_REASON } }
-        : { status: resolution === 'always' ? 'always' : 'approved', decision: { approved: true } });
+      card.settle = resolution => {
+        // "Always allow": the Host remembers the exact action (auto-approve-rules.mjs grants). The
+        // card's status stays 'always' whatever the client did with its own allow rule.
+        if (resolution === 'always' && autoApprove) {
+          void autoApprove.rememberAlways(agentId, { ...request, requestId, approvalPlatform: request.approvalPlatform })
+            .catch(error => log(`Local auto-review could not remember "always": ${error.message}`));
+        }
+        return finish(card, resolution === 'denied'
+          ? { status: 'denied', decision: { approved: false, reason: USER_DECLINED_REASON } }
+          : { status: resolution === 'always' ? 'always' : 'approved', decision: { approved: true } });
+      };
       pending.set(requestId, card);
       registry?.add(requestId, card);
       remember(request.toolCallId, { reason: approval.reason, fingerprint: request.fingerprint, approved: undefined });
@@ -374,6 +407,8 @@ export function createAutoReviewController({ agentId, registry, postCard, settle
     retiredCauseFor: toolCallId => shown.get(toolCallId)?.cause,
     getPendingApprovals: () => [...pending.values()].map(card => ({ requestId: card.requestId, toolCallId: card.toolCallId,
       surface: card.surface, agentId, entryId: card.entryId })),
+    /** The runner reports the MCP tool a card is about before it asks; auto-approve rules may name it. */
+    noteTool(tool) { if (autoApprove && typeof autoApprove.noteTool === 'function') autoApprove.noteTool(agentId, tool); },
     /** Surfaces whose review was turned off: their cards cannot be answered any more. */
     expireSurfaces(retired) {
       if (!retired?.size) return;

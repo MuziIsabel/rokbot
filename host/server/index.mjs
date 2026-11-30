@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Applications } from './applications.mjs';
 import { applicationsAdmin } from './applications-api.mjs';
+import { autoApproveAdmin } from './auto-approve-api.mjs';
 import { backupAdmin, createConfigBackup } from './config-backup.mjs';
 import { collectHostDiagnostics, diagnosticsAdmin } from './diagnostics.mjs';
 import { taskControlMethods } from './federation-tasks.mjs';
@@ -11,6 +12,7 @@ import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Auth, handleConnectPair, isAdminPairedDevice } from "./auth.mjs";
 import { DeviceModelSettings, Models } from "./models.mjs";
+import { createAutoApproveStore } from "../runtime/auto-approve-rules.mjs";
 import { isConfiguredModelRouting, publicModelRouting } from "../runtime/model-routing.mjs";
 import { UpdatesManager } from "./updates.mjs";
 import { Speech } from "./speech.mjs";
@@ -167,6 +169,11 @@ export async function createSelfHostServer(options = {}) {
     options.dataDir ?? process.env.ROKBOT_DATA_DIR ?? process.env.GROKBOT_DATA_DIR ?? "/data",
   );
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  // Auto-approve rules (#85): read here and by the Host extension (host/runtime/auto-approve-rules.mjs)
+  // from the same file, auto-approve-rules.json; default mode off. A missing file is the initial state.
+  const autoApproveStore = createAutoApproveStore({ dataDir,
+    log: message => console.warn(`[auto-approve] ${message}`) });
+  void autoApproveStore.loadForAdmin().catch(error => console.warn(`[auto-approve] ${error.message}`));
   const hostUrl = endpoint(
     options.hostUrl ??
       process.env.ROKBOT_INTERNAL_HOST_URL ??
@@ -704,6 +711,8 @@ export async function createSelfHostServer(options = {}) {
       response.writeHead(200, { 'content-type': 'audio/wav', 'content-length': wav.length });
       return response.end(wav);
     }
+    if (path === '/admin/api/auto-approve' || path.startsWith('/admin/api/auto-approve/'))
+      return autoApproveAdmin(request, response, path, autoApproveStore);
     if (await migrateAdmin(request, response, path, migration, { url, baseUrl: canonical ?? origin })) return;
     if (await tailcatAdmin(request, response, path, network)) return;
     if (await applicationsAdmin(request, response, path, applications, webhookOrigin(request, origin), { kind: 'admin', hash: hash(cookie(request, adminCookie)) })) return;
