@@ -33,12 +33,28 @@ export function resolveAutoReviewConfig(config) {
   };
 }
 const forcedChoiceRejected = error => error.status === 400 && /tool_choice|tool choice/i.test(error.message);
+// The shipped prompt tells the classifier how to apply saved Allow rules and, for sends only,
+// to copy the matching entry into matched_allow_instruction. Its closing instruction lists just
+// decision/reason/blocked_effect/outbound_authorization (plus proposed_allow_rule on BLOCK), so on
+// every other surface (Shell, Computer, MCP, automations, subagents) an ALLOW that a saved Allow
+// rule covers is reported without that field. The runner only honours an Allow rule it can name
+// (readClassification -> appliedRules effect=allow source=custom_rule), so the card is still shown
+// and the rule never takes effect (issue #89). The field's own schema description already says
+// "Set, whatever the decision, when one ... allow_instructions entry covers this call"; this
+// states it for the model where the prompt otherwise leaves it out. It widens nothing: only an
+// entry the user saved can be named, readClassification drops any other, and a BLOCK is untouched.
+const ALLOW_RULE_REPORTING = `\n\nReporting a saved Allow rule (every surface, not only sends): when Auto-review's decision is ALLOW`
+  + ` because one of the user's saved auto_run.allow_instructions entries covers this exact call, copy that one entry`
+  + ` character for character into matched_allow_instruction, exactly as you do a matching block entry. Set it`
+  + ` whenever one saved entry covers the call, whatever else drove the decision, and omit it otherwise. An ALLOW`
+  + ` that rests on no saved entry (or on the user's message alone) leaves it empty.`;
 const onlyTool = name => `\n\nRespond only by calling the ${name} tool exactly once.`;
 /** A retry tells the model what was wrong with its previous answer. */
 const retryNote = (name, problem) => (problem
   ? `\n\nYour previous answer could not be used: ${problem}. Call the ${name} tool again, exactly once, following its schema.` : '');
 const systemPrompt = (library, tool, { forced, problem }) =>
-  library.SAND_AUTO_REVIEW_CLASSIFIER_SYSTEM_PROMPT + (forced ? '' : onlyTool(tool.function.name)) + retryNote(tool.function.name, problem);
+  library.SAND_AUTO_REVIEW_CLASSIFIER_SYSTEM_PROMPT + ALLOW_RULE_REPORTING
+  + (forced ? '' : onlyTool(tool.function.name)) + retryNote(tool.function.name, problem);
 
 function single(calls, name, truncated) {
   if (truncated || calls.length !== 1 || calls[0].name !== name) throw new ReviewOutputError('Auto-review model did not return one complete classification');
