@@ -270,6 +270,42 @@ test("user management over HTTP: half-created accounts, self-protection and othe
   assert.equal(server.auth.device(bobDevice.deviceId).name, "Bob Mac");
 });
 
+test("a member's connector status check reports and does not start an authorization", { skip }, async (t) => {
+  const { server, adminCookie, consoleReq, deviceReq } = await boot(t);
+  await consoleReq(adminCookie, "POST", "/admin/api/users", { username: "bob", password: "bob-pass-1234", role: "member" });
+  const created = await consoleReq(adminCookie, "POST", "/admin/api/connectors", {
+    id: "demo-oauth",
+    name: "Demo OAuth",
+    description: "An OAuth connector every user's Bots share",
+    url: "https://mcp.example.invalid/mcp",
+    transport: "streamable-http",
+    auth: {
+      type: "oauth2",
+      authorizationUrl: "https://auth.example.invalid/authorize",
+      tokenUrl: "https://auth.example.invalid/token",
+      clientId: "client-123",
+    },
+  });
+  assert.ok(created.status === 200 || created.status === 201, `connector created (${created.status})`);
+  const bobDevice = await server.auth.pair({ username: "bob", password: "bob-pass-1234", deviceName: "Bob Phone", platform: "ios" });
+  const adminDevice = await server.auth.pair({ password: ADMIN_PW, deviceName: "Admin Phone", platform: "ios" });
+  const pendingAuthorizations = () => (server.connectors.store.data.states ?? []).length;
+
+  for (const body of [{ serverIds: ["demo-oauth"] }, { serverIds: ["demo-oauth"], forceReauth: true }]) {
+    const res = await deviceReq(bobDevice.token, "/local/mobile-rpc/CheckHttpMcpStatus", body);
+    assert.equal(res.status, 200);
+    assert.equal(res.json.statuses.length, 1);
+    assert.equal(res.json.statuses[0].requiresAuth, true);
+    assert.equal(res.json.statuses[0].hasValidToken, false);
+    assert.equal(res.json.statuses[0].authUrl, undefined, "no authorization is offered to a member");
+  }
+  assert.equal(pendingAuthorizations(), 0, "and none is pending on the Host");
+
+  const asAdmin = await deviceReq(adminDevice.token, "/local/mobile-rpc/CheckHttpMcpStatus", { serverIds: ["demo-oauth"] });
+  assert.match(asAdmin.json.statuses[0].authUrl, /^https:\/\/auth\.example\.invalid\/authorize\?/);
+  assert.equal(pendingAuthorizations(), 1);
+});
+
 test("a member's new Bot whose ownership cannot be recorded is not left for the primary user", {
   skip: skip || (process.platform === "win32" || process.getuid?.() === 0 ? "needs POSIX permissions as a normal user" : false),
 }, async (t) => {

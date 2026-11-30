@@ -390,8 +390,9 @@ export class Connectors {
     }
     check(false, 404, "连接器方法不存在");
   }
-  mobile(method, args = {}, origin, actor) {
-    return mobileRpc(this, method, args, origin, actor);
+  /** `statusOnly`: the caller may look at connectors but not start an authorization (a member). */
+  mobile(method, args = {}, origin, actor, { statusOnly = false } = {}) {
+    return mobileRpc(this, method, args, origin, actor, { statusOnly });
   }
   async internal(method, args = {}) {
     if (method === 'sync-skills') return this.plugins?.syncResult() ?? [];

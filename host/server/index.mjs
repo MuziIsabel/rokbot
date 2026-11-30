@@ -1523,7 +1523,8 @@ export async function createSelfHostServer(options = {}) {
       }
       return sendJson(response, 200, await connectors.mobile(method,
         // The original client omits the body for parameterless RPC methods.
-        await jsonBody(request, 512 * 1024, { allowEmpty: true }), webhookOrigin(request, mainOrigin), { kind: "device", id: found.id }));
+        await jsonBody(request, 512 * 1024, { allowEmpty: true }), webhookOrigin(request, mainOrigin), { kind: "device", id: found.id },
+        { statusOnly: found.role === "member" }));
     }
     if (path.startsWith("/vnc/")) {
       check(["GET", "HEAD"].includes(request.method), 405, "不支持的请求方法");
