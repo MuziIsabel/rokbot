@@ -303,10 +303,10 @@ test("HTTP server enforces multi-tenant isolation, refuses members at the consol
   const coreUrl = `http://127.0.0.1:${core.address().port}`;
 
   // Pre-seed attachments & canvases & usage ledger before starting server.
+  // Only the Bot that exists before the first start is on disk here; a Bot folder present at
+  // migration time is recorded as the primary user's, and Bob's Bot does not exist yet.
   await mkdir(join(hostDataDir, "agents", AGENT_A, "attachments"), { recursive: true });
-  await mkdir(join(hostDataDir, "agents", AGENT_B, "attachments"), { recursive: true });
   await writeFile(join(hostDataDir, "agents", AGENT_A, "attachments", "secret-a.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
-  await writeFile(join(hostDataDir, "agents", AGENT_B, "attachments", "secret-b.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
   await mkdir(join(dataDir, "canvases", CANVAS_A), { recursive: true });
   await writeFile(join(dataDir, "canvases", CANVAS_A, "meta.json"), JSON.stringify({
     id: CANVAS_A, agentId: AGENT_A, title: "Admin Canvas", visibility: "private", updatedAtMs: Date.now(), version: 1,
@@ -432,6 +432,8 @@ test("HTTP server enforces multi-tenant isolation, refuses members at the consol
   const bobBotRes = await devCall("/api/createAgent", bobDev.token, { body: { name: "Bob Bot" } });
   assert.equal(bobBotRes.status, 200);
   assert.equal(bobBotRes.json.id, AGENT_B);
+  await mkdir(join(hostDataDir, "agents", AGENT_B, "attachments"), { recursive: true });
+  await writeFile(join(hostDataDir, "agents", AGENT_B, "attachments", "secret-b.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
 
   const carolBotRes = await devCall("/api/createAgent", carolDev.token, { body: { name: "Carol Bot" } });
   assert.equal(carolBotRes.status, 200);

@@ -99,6 +99,14 @@ import {
   verifyPassword,
 } from "./security.mjs";
 import { TenantStore, PRIMARY_USER_ID, VALID_OWNER_AGENT_ID_RE } from "./tenants.mjs";
+import {
+  agentIdsInAttachmentPath,
+  agentRefsByKeyName,
+  agentRefsIn,
+  attachmentPathMethods,
+  deviceRpcPolicy,
+} from "./device-rpc-policy.mjs";
+import { scopeEventFrame, scopeHostSettingsForUser } from "./event-frame-filter.mjs";
 import { readJson } from "./storage.mjs";
 import { CanvasLinkOrigins, CanvasStore, configuredCanvasOrigin } from "./canvas-store.mjs";
 import { routeCanvas } from "./canvas-http.mjs";
@@ -1960,6 +1968,7 @@ export async function createSelfHostServer(options = {}) {
         400,
         "Bot ID 无效",
       );
+      check(canAccessAgent(found.userId, rawId), 404, "Bot 不存在");
       return proxyHttp(request, response, {
         target: hostUrl,
         path: `/avatars/${encodeURIComponent(rawId)}${url.search}`,
@@ -1973,6 +1982,7 @@ export async function createSelfHostServer(options = {}) {
     ) {
       const found = device(request, web);
       const userId = found.userId;
+      const callerId = userId ?? PRIMARY_USER_ID;
       connections.track(found.id, response);
       check(!['/api/importLocalSharedBot', '/api/localApplicationRpc', '/api/importLocalMigrationBot', '/api/importLocalMigrationUserMemory'].includes(path), 403, 'Administrator operation');
 
@@ -1982,27 +1992,22 @@ export async function createSelfHostServer(options = {}) {
           path: `${path}${url.search}`,
           token: internalToken,
           rewrite: (value) => {
-            const rewritten = rewriteSharingUrls(tickets.rewrite(value, found.id, origin), mainOrigin);
-            if (!rewritten || typeof rewritten !== "object") return rewritten;
-            if (Array.isArray(rewritten.agents)) {
-              rewritten.agents = rewritten.agents.filter((a) => a?.id && canAccessAgent(userId, a.id));
-            }
-            const aid =
-              rewritten.agentId ??
-              rewritten.agent?.id ??
-              rewritten.payload?.agentId ??
-              (rewritten.type === "agent" ? rewritten.id : null);
-            if (typeof aid === "string" && aid && !canAccessAgent(userId, aid)) {
-              return null;
-            }
-            return rewritten;
+            const scoped = scopeEventFrame(value, {
+              canAccess: (id) => canAccessAgent(userId, id),
+              isPrimary: (userId ?? PRIMARY_USER_ID) === tenants.primaryUserId,
+            });
+            if (scoped === null) return null;
+            return rewriteSharingUrls(tickets.rewrite(scoped, found.id, origin), mainOrigin);
           },
         });
       }
 
       const rpcMethod = path.slice("/api/".length);
-      if (rpcMethod === "setHostSettings") {
-        check(found.role === "admin", 403, "仅管理员可修改上级后台配置");
+      const rpcPolicy = deviceRpcPolicy(rpcMethod);
+      if (found.role !== "admin") {
+        check(rpcPolicy.access !== "unknown", 404, "接口不存在");
+        check(rpcPolicy.access !== "admin", 403, "仅管理员可修改上级后台配置");
+        check(rpcPolicy.access !== "host-only", 403, "仅管理员可执行此操作");
       }
 
       const readJsonRaw = async (limit) => {
@@ -2035,13 +2040,21 @@ export async function createSelfHostServer(options = {}) {
         }
       };
 
-      if (taskControlMethods.has(rpcMethod)) {
-        const targetAgentId = typeof input?.agentId === "string" && input.agentId
-          ? input.agentId
-          : (typeof input?.id === "string" && input.id ? input.id : null);
-        if (targetAgentId) {
-          assertOwnedAgents([targetAgentId]);
+      // Ownership is decided here, once, from the keys the core reads for this method; the
+      // branches below answer the call and add nothing to that decision.
+      assertOwnedAgents(
+        rpcPolicy.access === "unknown" ? agentRefsByKeyName(rpcMethod, input) : agentRefsIn(input, rpcPolicy.agentPaths),
+      );
+      if (attachmentPathMethods.has(rpcMethod) && input?.path !== undefined) {
+        const named = agentIdsInAttachmentPath(input.path);
+        check(named !== null, 400, "附件地址无效");
+        for (const aid of named) {
+          // A name that cannot be a Bot id is some other folder under an "agents" directory.
+          if (VALID_OWNER_AGENT_ID_RE.test(aid)) check(canAccessAgent(userId, aid), 404, "附件不存在");
         }
+      }
+
+      if (taskControlMethods.has(rpcMethod)) {
         const remote = await federation.control(rpcMethod, input);
         return sendJson(response, 200, remote ? { accepted: true } : await internalHostClient(hostUrl, internalToken)(rpcMethod, input));
       }
@@ -2119,63 +2132,47 @@ export async function createSelfHostServer(options = {}) {
         check(canAccessAgent(userId, input.agentId), 404, "Bot 不存在");
       }
 
-      if (rpcMethod === "listAgents") {
-        const result = await internalHostClient(hostUrl, internalToken)("listAgents", input);
-        if (Array.isArray(result)) {
-          const filtered = result.filter((item) => item?.id && canAccessAgent(userId, item.id));
-          return sendJson(response, 200, rewriteSharingUrls(tickets.rewrite(filtered, found.id, origin), mainOrigin));
-        }
-        return sendJson(response, 200, rewriteSharingUrls(tickets.rewrite(result, found.id, origin), mainOrigin));
-      }
-
-      if (["createAgent", "createGroup", "duplicateAgent"].includes(rpcMethod)) {
-        if (rpcMethod === "duplicateAgent") {
-          const srcId = input?.id ?? input?.agentId ?? input?.sourceAgentId;
-          if (srcId !== undefined) assertOwnedAgents([srcId]);
-        }
-        if (rpcMethod === "createGroup") {
-          for (const key of ["memberIds", "agentIds"]) {
-            if (Array.isArray(input?.[key])) assertOwnedAgents(input[key]);
-          }
-        }
+      if (["createAgent", "createGroup", "duplicateAgent", "createAgentFromTemplate"].includes(rpcMethod)) {
         const created = await internalHostClient(hostUrl, internalToken)(rpcMethod, input);
         const createdId = created?.id ?? created?.agent?.id ?? created?.agentId;
         if (typeof createdId === "string" && VALID_OWNER_AGENT_ID_RE.test(createdId)) {
-          await tenants.assignAgentOwner(createdId, userId, found.tenantId);
+          // The core answers a repeated clientNonce with the Bot the first call created, which may
+          // be another user's: never hand that Bot or its ownership to this caller.
+          const owner = tenants.ownerOf(createdId);
+          check(owner === null || owner === callerId, 409, "Bot 创建请求重复");
+          if (owner === null) await tenants.assignAgentOwner(createdId, callerId, found.tenantId);
         }
         return sendJson(response, 200, rewriteSharingUrls(tickets.rewrite(created, found.id, origin), mainOrigin));
       }
 
-      const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-      const AGENT_ID_RPC_RE = /(?:Agent|Group|Transcript|Prompt|Automation|Routine|Session|Run|Chat|Memory|Conversation|Message|Turn)/;
-      const referencedAgents = [];
-      for (const field of ["agentId", "sourceAgentId", "targetAgentId"]) {
-        if (typeof input?.[field] === "string" && input[field]) referencedAgents.push(input[field]);
-      }
-      for (const field of ["agentIds", "memberIds"]) {
-        if (Array.isArray(input?.[field])) referencedAgents.push(...input[field]);
-      }
-      if (Array.isArray(input?.ids) && (AGENT_ID_RPC_RE.test(rpcMethod) || input.ids.some((id) => typeof id === "string" && UUID_RE.test(id)))) {
-        referencedAgents.push(...input.ids);
-      }
-      if (
-        typeof input?.id === "string" &&
-        input.id &&
-        !input.agentId &&
-        (AGENT_ID_RPC_RE.test(rpcMethod) || UUID_RE.test(input.id))
-      ) {
-        referencedAgents.push(input.id);
-      }
-      if (referencedAgents.length > 0) {
-        assertOwnedAgents(referencedAgents);
-      }
+      const canSee = (id) => canAccessAgent(userId, id);
+      // Replies that list Bots of every user of this Host, narrowed to the caller's.
+      const scopeReply = (value) => {
+        if (rpcMethod === "listAgents") {
+          if (Array.isArray(value)) return value.filter((item) => item?.id && canSee(item.id));
+          if (Array.isArray(value?.agents)) {
+            return { ...value, agents: value.agents.filter((item) => item?.id && canSee(item.id)) };
+          }
+          return value;
+        }
+        if (rpcMethod === "listAllAutomations" && Array.isArray(value)) {
+          return value.filter((item) => typeof item?.agentId === "string" && canSee(item.agentId));
+        }
+        if (rpcMethod === "getHostSettings") return scopeHostSettingsForUser(value, canSee);
+        if (rpcMethod === "countAgents" && typeof value === "number") {
+          return callerId === tenants.primaryUserId
+            ? Math.max(0, value - tenants.agentCountOwnedByOthers(callerId))
+            : tenants.agentIdsForUser(callerId).size;
+        }
+        return value;
+      };
 
       return proxyHttp(request, response, {
         target: hostUrl,
         path: `${path}${url.search}`,
         token: internalToken,
         body: raw,
-        rewrite: (value) => rewriteSharingUrls(tickets.rewrite(value, found.id, origin), mainOrigin),
+        rewrite: (value) => rewriteSharingUrls(tickets.rewrite(scopeReply(value), found.id, origin), mainOrigin),
         // Every listAgents caller renders the picker/notifications from id/name/title only and draws
         // an initial when avatarDataUrl is null (group-create.cjs); the full inline avatars are ~500KB
         // each and time out at 25+ bots. Ask the Host for the slim shape (~90KB) instead; a full image

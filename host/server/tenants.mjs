@@ -224,6 +224,14 @@ export class TenantStore {
     return ids;
   }
 
+  agentCountOwnedByOthers(userId) {
+    let count = 0;
+    for (const info of Object.values(this.store.value.botOwners ?? {})) {
+      if (info?.ownerId && info.ownerId !== userId) count += 1;
+    }
+    return count;
+  }
+
   async assignAgentOwner(agentId, ownerId, tenantId = DEFAULT_TENANT_ID, { migrated = false } = {}) {
     check(typeof agentId === "string" && VALID_OWNER_AGENT_ID_RE.test(agentId), 400, "Bot ID 无效");
     const safeOwnerId = validateUserId(ownerId);
