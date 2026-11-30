@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -222,7 +222,7 @@ async function boot(t) {
     });
     return { status: res.status, json: await res.json().catch(() => null) };
   };
-  return { server, origin, coreState, adminCookie, consoleReq, deviceReq };
+  return { server, origin, hostDataDir, coreState, adminCookie, consoleReq, deviceReq };
 }
 
 test("user management over HTTP: half-created accounts, self-protection and other users' devices", { skip }, async (t) => {
@@ -268,6 +268,31 @@ test("user management over HTTP: half-created accounts, self-protection and othe
   }
   assert.equal(server.auth.authenticate(bobDevice.token)?.userId, bob.id);
   assert.equal(server.auth.device(bobDevice.deviceId).name, "Bob Mac");
+});
+
+test("a member's new Bot whose ownership cannot be recorded is not left for the primary user", {
+  skip: skip || (process.platform === "win32" || process.getuid?.() === 0 ? "needs POSIX permissions as a normal user" : false),
+}, async (t) => {
+  const { server, hostDataDir, coreState, adminCookie, consoleReq, deviceReq } = await boot(t);
+  const bob = (await consoleReq(adminCookie, "POST", "/admin/api/users", {
+    username: "bob", password: "bob-pass-1234", role: "member",
+  })).json.user;
+  const bobDevice = await server.auth.pair({ username: "bob", password: "bob-pass-1234", deviceName: "Bob Mac", platform: "desktop" });
+
+  // The runtime's ownership mirror cannot be written.
+  const mirrorDir = join(hostDataDir, "tenants");
+  await chmod(mirrorDir, 0o500);
+  t.after(() => chmod(mirrorDir, 0o700).catch(() => {}));
+  const failed = await deviceReq(bobDevice.token, "/api/createAgent", { name: "Bob Bot" });
+  await chmod(mirrorDir, 0o700);
+
+  assert.ok(failed.status >= 500, `expected a server error, got ${failed.status}`);
+  assert.equal(coreState.agents.size, 0, "the Bot is taken back out of the core");
+  assert.deepEqual([...server.tenants.agentIdsForUser(bob.id)], []);
+
+  const created = await deviceReq(bobDevice.token, "/api/createAgent", { name: "Bob Bot" });
+  assert.equal(created.status, 200);
+  assert.equal(server.tenants.ownerOf(created.json.id), bob.id);
 });
 
 test("deleting a user whose Bots the core fails to delete leaves them nobody's, not the primary user's", { skip }, async (t) => {

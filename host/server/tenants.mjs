@@ -1,11 +1,14 @@
+import { randomBytes } from "node:crypto";
 import {
   copyFile,
   lstat,
   mkdir,
   readdir,
   readFile,
+  rename,
   rm,
   stat,
+  utimes,
 } from "node:fs/promises";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -71,7 +74,29 @@ export function safeTenantSubpath(baseDir, userId, ...parts) {
   return target;
 }
 
-async function copyTreeIfMissing(srcDir, dstDir, copiedFiles = []) {
+const TEMP_NAME_RE = /\.[a-f0-9]{16}\.tmp$/;
+const COPIED_TIME_SLACK_MS = 1;
+
+/**
+ * Copies one file so that the destination either does not exist or is complete: a process killed
+ * half-way leaves a temporary name the next run ignores, never a truncated file under the real
+ * name that "copy if missing" would then keep. The modification time is carried over (to the
+ * millisecond, which is what utimes can set): the library index recognises a file by its size and
+ * time, and a rollback compares times to tell what changed after the migration.
+ */
+async function copyFilePreserving(src, dst, info) {
+  const temporary = `${dst}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    await copyFile(src, temporary);
+    await utimes(temporary, info.atime, info.mtime);
+    await rename(temporary, dst);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
+}
+
+async function copyTreeIfMissing(srcDir, dstDir, copiedFiles = [], skippedLinks = []) {
   let entries;
   try {
     entries = await readdir(srcDir, { withFileTypes: true });
@@ -81,24 +106,67 @@ async function copyTreeIfMissing(srcDir, dstDir, copiedFiles = []) {
   }
   await mkdir(dstDir, { recursive: true, mode: 0o700 });
   for (const entry of entries) {
-    if (/\.[a-f0-9]{16}\.tmp$/.test(entry.name)) continue;
+    if (TEMP_NAME_RE.test(entry.name)) continue;
     const src = join(srcDir, entry.name);
     const dst = join(dstDir, entry.name);
     const info = await lstat(src);
-    if (info.isSymbolicLink()) continue;
+    if (info.isSymbolicLink()) {
+      // Not followed: the target may be outside the data directory. Reported, so it is not lost silently.
+      skippedLinks.push(src);
+      continue;
+    }
     if (info.isDirectory()) {
-      await copyTreeIfMissing(src, dst, copiedFiles);
+      await copyTreeIfMissing(src, dst, copiedFiles, skippedLinks);
       continue;
     }
     if (!info.isFile()) continue;
     const exists = await stat(dst).then(() => true, () => false);
     if (!exists) {
       await mkdir(dirname(dst), { recursive: true, mode: 0o700 });
-      await copyFile(src, dst);
+      await copyFilePreserving(src, dst, info);
       copiedFiles.push(src);
     }
   }
   return copiedFiles;
+}
+
+/**
+ * The library index recognises a file by its size and modification time. A copy carries the time
+ * only to the millisecond, so each entry that described the legacy file is pointed at the time
+ * its copy really has; without this every migrated file loses its stored content type.
+ */
+async function libraryIndexForCopies(index, legacyLibraryDir, tenantLibraryDir) {
+  if (!index || !Array.isArray(index.files)) return index;
+  const files = [];
+  for (const item of index.files) {
+    let next = item;
+    const named =
+      item &&
+      typeof item.agentId === "string" &&
+      VALID_OWNER_AGENT_ID_RE.test(item.agentId) &&
+      typeof item.name === "string" &&
+      item.name !== "" &&
+      item.name !== "." &&
+      item.name !== ".." &&
+      !/[\\/\0]/.test(item.name);
+    if (named) {
+      const [legacy, copy] = await Promise.all([
+        stat(join(legacyLibraryDir, item.agentId, item.name)).catch(() => null),
+        stat(join(tenantLibraryDir, item.agentId, item.name)).catch(() => null),
+      ]);
+      if (
+        legacy?.isFile() &&
+        copy?.isFile() &&
+        item.sizeBytes === legacy.size &&
+        item.updatedAtMs === legacy.mtimeMs &&
+        copy.size === legacy.size
+      ) {
+        next = { ...item, updatedAtMs: copy.mtimeMs };
+      }
+    }
+    files.push(next);
+  }
+  return { ...index, files };
 }
 
 async function mergeTreeInto(srcDir, dstDir) {
@@ -123,9 +191,11 @@ async function mergeTreeInto(srcDir, dstDir) {
     }
     if (!info.isFile()) continue;
     const dstInfo = await stat(dst).catch(() => null);
-    if (!dstInfo || info.mtimeMs > dstInfo.mtimeMs) {
+    // An untouched copy has its source's time rounded to the millisecond, so it can read as a
+    // fraction of a millisecond newer. Only a file written after that counts as changed.
+    if (!dstInfo || info.mtimeMs - dstInfo.mtimeMs > COPIED_TIME_SLACK_MS) {
       await mkdir(dirname(dst), { recursive: true, mode: 0o700 });
-      await copyFile(src, dst);
+      await copyFilePreserving(src, dst, info);
       merged++;
     }
   }
@@ -142,6 +212,31 @@ export class TenantStore {
     this.store = new JsonStore(join(this.dataDir, "tenants.json"), emptyTenants());
     this.migrationLogPath = join(this.dataDir, "tenants-migration.json");
     this.ownersMirrorPath = join(this.hostDataDir, "tenants", "bot-owners.json");
+    this.ownersTail = Promise.resolve();
+  }
+
+  /**
+   * One ownership change at a time, and never a record the runtime's mirror does not have: the
+   * gateway reads tenants.json, the runtime reads the mirror to pick the user memory a Bot uses.
+   * If the mirror cannot be written the change is taken back, so the two never disagree about
+   * whose Bot it is.
+   */
+  changeOwners(mutator) {
+    const run = this.ownersTail.then(async () => {
+      const before = structuredClone(this.store.value.botOwners ?? {});
+      const result = await this.store.mutate(mutator);
+      try {
+        await this.syncOwnersMirror();
+      } catch (error) {
+        await this.store.mutate((state) => {
+          state.botOwners = before;
+        }).catch(() => {});
+        throw error;
+      }
+      return result;
+    });
+    this.ownersTail = run.catch(() => {});
+    return run;
   }
 
   get defaultTenantId() {
@@ -237,7 +332,7 @@ export class TenantStore {
     const safeOwnerId = validateUserId(ownerId);
     const safeTenantId = validateTenantId(tenantId);
     await this.ensureUserWorkspace(safeOwnerId, safeTenantId);
-    await this.store.mutate((state) => {
+    await this.changeOwners((state) => {
       state.botOwners ??= {};
       state.botOwners[agentId] = {
         ownerId: safeOwnerId,
@@ -246,13 +341,11 @@ export class TenantStore {
         ...(migrated ? { migrated: true } : {}),
       };
     });
-    await this.syncOwnersMirror();
   }
 
   async ensureLegacyAgentOwners(agentIds) {
     if (!Array.isArray(agentIds) || agentIds.length === 0) return;
-    let changed = false;
-    await this.store.mutate((state) => {
+    await this.changeOwners((state) => {
       state.botOwners ??= {};
       const now = new Date().toISOString();
       for (const id of agentIds) {
@@ -264,26 +357,19 @@ export class TenantStore {
             createdAt: now,
             migrated: true,
           };
-          changed = true;
         }
       }
     });
-    if (changed) await this.syncOwnersMirror();
   }
 
   async removeAgents(ids) {
     if (!Array.isArray(ids) || ids.length === 0) return;
-    let changed = false;
-    await this.store.mutate((state) => {
+    await this.changeOwners((state) => {
       state.botOwners ??= {};
       for (const id of ids) {
-        if (Object.hasOwn(state.botOwners, id)) {
-          delete state.botOwners[id];
-          changed = true;
-        }
+        if (Object.hasOwn(state.botOwners, id)) delete state.botOwners[id];
       }
     });
-    if (changed) await this.syncOwnersMirror();
   }
 
   async removeUserWorkspace(userId) {
@@ -299,8 +385,9 @@ export class TenantStore {
     if (this.store.value.migration?.status !== "completed") {
       await this.migrateLegacyData();
     } else {
-      const mirrorExists = await stat(this.ownersMirrorPath).then(() => true, () => false);
-      if (!mirrorExists) await this.syncOwnersMirror();
+      // Written on every start, not only when missing: a process that died between the record and
+      // the mirror leaves the runtime resolving a Bot to the wrong user's memory until this runs.
+      await this.syncOwnersMirror();
     }
     return this;
   }
@@ -319,38 +406,41 @@ export class TenantStore {
       }
     }
 
+    const skippedLinks = [];
     const copiedUserMemory = await copyTreeIfMissing(
       join(this.hostDataDir, "user-memory"),
       this.userMemoryDir(primaryUserId),
+      [],
+      skippedLinks,
     );
 
+    const legacyLibraryDir = join(this.dataDir, "library");
     const copiedLibraryFiles = await copyTreeIfMissing(
-      join(this.dataDir, "library"),
+      legacyLibraryDir,
       this.userLibraryDir(primaryUserId),
+      [],
+      skippedLinks,
     );
 
     const legacyLibraryIndex = await readJson(join(this.dataDir, "library-index.json"), null);
     const tenantLibraryIndexPath = join(this.userDataDir(primaryUserId), "library-index.json");
     const tenantLibraryIndexExists = await stat(tenantLibraryIndexPath).then(() => true, () => false);
     if (legacyLibraryIndex && !tenantLibraryIndexExists) {
-      await writePrivate(tenantLibraryIndexPath, `${JSON.stringify(legacyLibraryIndex)}\n`);
+      const index = await libraryIndexForCopies(
+        legacyLibraryIndex,
+        legacyLibraryDir,
+        this.userLibraryDir(primaryUserId),
+      );
+      await writePrivate(tenantLibraryIndexPath, `${JSON.stringify(index)}\n`);
     }
-
-    const legacyProfile = await readJson(join(this.dataDir, "user-profile.json"), null);
-    const tenantProfilePath = this.userProfileFile(primaryUserId);
-    const tenantProfileExists = await stat(tenantProfilePath).then(() => true, () => false);
-    if (legacyProfile && !tenantProfileExists) {
-      await writePrivate(
-        tenantProfilePath,
-        `${JSON.stringify({
-          version: 1,
-          displayName: legacyProfile.displayName ?? "本地工作区",
-          avatarDataUrl: legacyProfile.avatarDataUrl ?? null,
-          avatarVersion: legacyProfile.avatarVersion ?? 0,
-          updatedAt: legacyProfile.updatedAt ?? null,
-        })}\n`,
+    if (skippedLinks.length > 0) {
+      console.warn(
+        `[tenants] migration left ${skippedLinks.length} symbolic link(s) in place; see tenants-migration.json`,
       );
     }
+
+    // The primary user's profile is not copied: Profile keeps it in user-profile.json, where the
+    // single-user version reads it too.
 
     const migratedAt = new Date().toISOString();
     const migratedAgentIds = [];
@@ -388,6 +478,9 @@ export class TenantStore {
         copiedUserMemoryCount: copiedUserMemory.length,
         copiedLibraryFilesCount: copiedLibraryFiles.length,
         legacyPathsPreserved: true,
+        // Symbolic links are not followed and stay where they were, at the legacy path.
+        skippedSymbolicLinks: skippedLinks.slice(0, 200),
+        skippedSymbolicLinkCount: skippedLinks.length,
       }, null, 2)}\n`,
     );
     await this.syncOwnersMirror();
@@ -419,26 +512,8 @@ export class TenantStore {
       await writePrivate(legacyIndexPath, `${JSON.stringify({ version: 1, files: [...byKey.values()] })}\n`);
     }
 
-    const tenantProfile = await readJson(this.userProfileFile(primaryUserId), null);
-    if (tenantProfile) {
-      const legacyProfilePath = join(this.dataDir, "user-profile.json");
-      const legacyProfile = await readJson(legacyProfilePath, {
-        version: 1,
-        displayName: "本地工作区",
-        hostName: "RokBot Host",
-        avatarDataUrl: null,
-        avatarVersion: 0,
-        updatedAt: null,
-      });
-      const next = {
-        ...legacyProfile,
-        displayName: tenantProfile.displayName ?? legacyProfile.displayName,
-        avatarDataUrl: tenantProfile.avatarDataUrl ?? legacyProfile.avatarDataUrl,
-        avatarVersion: tenantProfile.avatarVersion ?? legacyProfile.avatarVersion,
-        updatedAt: tenantProfile.updatedAt ?? legacyProfile.updatedAt,
-      };
-      await writePrivate(legacyProfilePath, `${JSON.stringify(next)}\n`);
-    }
+    // user-profile.json is left alone: it is the primary user's live profile on both versions, and
+    // an earlier build's snapshot of it under tenants/ is older than what the user has saved since.
 
     const rolledBackAt = new Date().toISOString();
     await this.store.mutate((state) => {

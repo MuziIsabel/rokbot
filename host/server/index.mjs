@@ -2153,7 +2153,18 @@ export async function createSelfHostServer(options = {}) {
           // be another user's: never hand that Bot or its ownership to this caller.
           const owner = tenants.ownerOf(createdId);
           check(owner === null || owner === callerId, 409, "Bot 创建请求重复");
-          if (owner === null) await tenants.assignAgentOwner(createdId, callerId, found.tenantId);
+          if (owner === null) {
+            try {
+              await tenants.assignAgentOwner(createdId, callerId, found.tenantId);
+            } catch (error) {
+              // A Bot without a record is the primary user's. One made for anyone else must not
+              // stay that way: it is taken back out of the core and the caller is told it failed.
+              if (callerId !== tenants.primaryUserId) {
+                await internalHostClient(hostUrl, internalToken)("deleteAgents", { ids: [createdId] }).catch(() => {});
+              }
+              throw error;
+            }
+          }
         }
         return sendJson(response, 200, rewriteSharingUrls(tickets.rewrite(created, found.id, origin), mainOrigin));
       }
