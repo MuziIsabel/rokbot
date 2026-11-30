@@ -35,6 +35,9 @@ import {
   wrapInferenceForSelfHosted,
 } from './local-state-tools.mjs';
 import { createLocalCanvasTools } from './local-canvas-tools.mjs';
+import { createLocalNotesTools } from './local-notes-tools.mjs';
+import { createLocalRoutineTools } from './local-routine-tools.mjs';
+import { createLocalSystemTools } from './local-system-tools.mjs';
 import { installAgentBoundCards, withAgentActionTarget } from './agent-bound-cards.mjs';
 import { createCurrentModelTool, createServedModelTracker } from './current-model.mjs';
 import {
@@ -908,6 +911,13 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const effortTool = createLocalEffortToolPort({ session });
   // Local canvases replace the official cloud canvas service (WriteCanvas & co.).
   const canvasTools = dataDir ? createLocalCanvasTools({ library, dataDir, agentId }).tools : [];
+  const notesTools = (dataDir || process.env.ROKBOT_NOTES_DIR) ? createLocalNotesTools({ library, dataDir }).tools : [];
+  const routineTools = createLocalRoutineTools({
+    library,
+    session,
+    defaultTimeZone: settingsExt?.getUserTimeZone?.(),
+  }).tools;
+  const systemTools = createLocalSystemTools({ library, dataDir, session, tm, mcpExt }).tools;
   // Read-only CurrentModel: the model (or fallback) that actually served this runner's latest call,
   // plus the configured route for the next turns from the same live routing object inference uses.
   const servedModels = createServedModelTracker();
@@ -917,6 +927,9 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const modelChange = modelChangeControllerFor(tm, { dataDir, liveRouting, nextEntryId, createSendMessageEntry });
   const localExtraTools = [
     ...canvasTools,
+    ...notesTools,
+    ...routineTools,
+    ...systemTools,
     createCurrentModelTool(library, servedModels, { configured: () => describeRouteSummary(liveRouting?.summary?.(agentId)) }),
     createProposeModelChangeTool(library, {
       controller: modelChange, provenance: turnProvenance, agentId,
