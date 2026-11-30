@@ -264,6 +264,23 @@ export function createUsersPage({ api, toast, busy, refresh }) {
       };
       actions.push(pwdBtn);
 
+      const clearDataBtn = button(t('清 Bot 数据'), { size: 'sm' });
+      clearDataBtn.onclick = async () => {
+        if (!(await confirmAction({
+          title: t('清理用户“{0}”的 Bot 数据？', user.username),
+          message: t('将永久删除该用户名下的所有 Bot、对话记录、记忆、资料库与画布，但会保留该用户的账号与登录凭证。'),
+          action: t('清理数据'),
+        }))) return;
+        busy(clearDataBtn, async () => {
+          try {
+            const res = await api(`/admin/api/users/${user.id}/clear-data`, { method: 'POST', body: {} });
+            toast(t('已清理该用户名下 {0} 个 Bot 及相关数据（账号已保留）', res.deletedAgents ?? 0));
+            await load();
+          } catch (error) { toast(error.message, true); }
+        });
+      };
+      actions.push(clearDataBtn);
+
       // The server refuses a role change or a disable of the signed-in account, like a delete.
       if (!user.isPrimary && user.id !== currentUser?.id) {
         const nextRole = user.role === 'admin' ? 'member' : 'admin';
@@ -289,11 +306,15 @@ export function createUsersPage({ api, toast, busy, refresh }) {
         if (user.id !== currentUser?.id) {
           const delBtn = button(t('删除'), { size: 'sm', variant: 'danger' });
           delBtn.onclick = async () => {
-            if (!(await confirmAction({ title: t('删除用户“{0}”？', user.username), message: t('该用户的会话与设备将被立即撤销。'), action: t('删除') }))) return;
+            if (!(await confirmAction({
+              title: t('删除用户“{0}”？', user.username),
+              message: t('该用户的账号、会话与设备将被立即撤销，且名下全部 Bot 数据（Bot、对话、记忆、资料库与独立 Box）将被永久删除且无法恢复。如只想清空数据请使用「清 Bot 数据」。'),
+              action: t('永久删除'),
+            }))) return;
             busy(delBtn, async () => {
               try {
                 await api(`/admin/api/users/${user.id}`, { method: 'DELETE' });
-                toast(t('用户已删除'));
+                toast(t('用户及名下 Bot 数据已删除'));
                 await load();
               } catch (error) { toast(error.message, true); }
             });

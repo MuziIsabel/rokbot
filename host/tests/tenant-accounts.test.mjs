@@ -543,3 +543,36 @@ test("invite links let admins invite new users via a public landing page and enf
   assert.equal(revoked.status, 200);
   assert.equal((await fetch(`${origin}/api/public/invites/${second.json.token}`)).status, 404);
 });
+
+test("clearing a user's Bot data removes their Bots and memory while preserving their account and active devices", { skip }, async (t) => {
+  const { server, coreState, adminCookie, consoleReq, deviceReq } = await boot(t);
+  const bob = (await consoleReq(adminCookie, "POST", "/admin/api/users", {
+    username: "bob", password: "bob-password-123", role: "member",
+  })).json.user;
+  const bobDevice = await server.auth.pair({ username: "bob", password: "bob-password-123", deviceName: "Bob Mac", platform: "desktop" });
+  const adminDevice = await server.auth.pair({ password: ADMIN_PW, deviceName: "Admin Mac", platform: "desktop" });
+
+  const bobBot = (await deviceReq(bobDevice.token, "/api/createAgent", { name: "Bob Bot" })).json.id;
+  const adminBot = (await deviceReq(adminDevice.token, "/api/createAgent", { name: "Admin Bot" })).json.id;
+  assert.equal(server.tenants.ownerOf(bobBot), bob.id);
+  assert.equal(server.tenants.ownerOf(adminBot), PRIMARY_USER_ID);
+
+  // Clear Bob's Bot data only, keeping Bob's account and device intact.
+  const cleared = await consoleReq(adminCookie, "POST", `/admin/api/users/${bob.id}/clear-data`, {});
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.json.accountPreserved, true);
+  assert.equal(cleared.json.deletedAgents, 1);
+  assert.equal(cleared.json.pendingAgents, 0);
+
+  // Bob's Bot is gone; Admin's Bot is untouched.
+  assert.equal(coreState.agents.has(bobBot), false);
+  assert.equal(server.tenants.ownerOf(bobBot), null);
+  assert.equal(coreState.agents.has(adminBot), true);
+
+  // Bob's account and existing device token remain valid and can create new Bots.
+  assert.ok(server.auth.user(bob.id));
+  assert.ok(server.auth.authenticate(bobDevice.token));
+  const nextBot = await deviceReq(bobDevice.token, "/api/createAgent", { name: "Bob Fresh Bot" });
+  assert.equal(nextBot.status, 200);
+  assert.equal(server.tenants.ownerOf(nextBot.json.id), bob.id);
+});

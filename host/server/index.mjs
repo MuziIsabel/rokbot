@@ -905,6 +905,67 @@ export async function createSelfHostServer(options = {}) {
       }
       throw new HttpError(405, "Method not allowed");
     }
+    const purgeUserBotData = async (targetId, { keepAccount = false } = {}) => {
+      const ownedAgentIds = [...tenants.agentIdsForUser(targetId)];
+      let coreDeleted = true;
+      if (ownedAgentIds.length > 0) {
+        coreDeleted = false;
+        try {
+          await internalHostClient(hostUrl, internalToken)(
+            "deleteAgents",
+            { ids: ownedAgentIds },
+            { signal: AbortSignal.timeout(10_000) },
+          );
+          coreDeleted = true;
+        } catch (error) {
+          console.warn(
+            `[tenants] core deleteAgents failed for ${keepAccount ? "cleared" : "deleted"} user ${targetId}: ${error?.message ?? error}`,
+          );
+        }
+        if (!coreDeleted) {
+          for (const aid of ownedAgentIds) {
+            if (VALID_OWNER_AGENT_ID_RE.test(aid)) {
+              await rm(join(hostDataDir, "agents", aid), { recursive: true, force: true }).catch(() => {});
+            }
+          }
+        }
+        removeAgentsFromSearchIndex(hostDataDir, ownedAgentIds);
+        await canvasStore.removeAgents(ownedAgentIds);
+        await webhooks.removeAgents(ownedAgentIds);
+        await automationWebhooks.removeAgents(ownedAgentIds);
+        await notifications.removeAgents(ownedAgentIds);
+        await suggestions.removeAgents(ownedAgentIds);
+        await models.removeBotRoutes(ownedAgentIds);
+        await removeUsageForAgents(join(dataDir, "usage"), ownedAgentIds);
+        await removeRoutingForAgents(join(dataDir, "routing"), ownedAgentIds);
+        usageNamesCache = null;
+        // A Bot without an ownership record is the primary user's. While the core may still list
+        // these, their records stay so they are never handed over to the primary account.
+        if (coreDeleted) await tenants.removeAgents(ownedAgentIds);
+      }
+      await library.removeUser(targetId);
+      if (keepAccount) {
+        const memDir = tenants.userMemoryDir(targetId);
+        await rm(memDir, { recursive: true, force: true }).catch(() => {});
+        await mkdir(join(memDir, "log"), { recursive: true, mode: 0o700 });
+        await tenantBoxes.stopBox(targetId, { removeNetwork: false }).catch(() => {});
+      }
+      return {
+        ok: true,
+        deletedAgents: coreDeleted ? ownedAgentIds.length : 0,
+        pendingAgents: coreDeleted ? 0 : ownedAgentIds.length,
+      };
+    };
+
+    const userClearDataMatch = /^\/admin\/api\/users\/([a-z0-9][a-z0-9_-]{1,62})\/clear-data$/.exec(path);
+    if (userClearDataMatch) {
+      requireAdmin(actor);
+      if (method !== "POST") throw new HttpError(405, "Method not allowed");
+      const targetId = userClearDataMatch[1];
+      check(auth.user(targetId), 404, "用户不存在");
+      const purged = await purgeUserBotData(targetId, { keepAccount: true });
+      return sendJson(response, 200, { ...purged, accountPreserved: true });
+    }
     const userItemMatch = /^\/admin\/api\/users\/([a-z0-9][a-z0-9_-]{1,62})$/.exec(path);
     if (userItemMatch) {
       requireAdmin(actor);
@@ -925,54 +986,15 @@ export async function createSelfHostServer(options = {}) {
         });
       }
       if (method === "DELETE") {
-        const ownedAgentIds = [...tenants.agentIdsForUser(targetId)];
         const result = await auth.deleteUser(targetId, { actorId: userId });
         webClient.revokeUserTickets(targetId);
         await revokeUserDevices(result.revokedDeviceIds);
         await tenantBoxes.stopBox(targetId, { removeNetwork: true }).catch(() => {});
-        let coreDeleted = true;
-        if (ownedAgentIds.length > 0) {
-          coreDeleted = false;
-          try {
-            await internalHostClient(hostUrl, internalToken)(
-              "deleteAgents",
-              { ids: ownedAgentIds },
-              { signal: AbortSignal.timeout(10_000) },
-            );
-            coreDeleted = true;
-          } catch (error) {
-            console.warn(`[tenants] core deleteAgents failed for deleted user ${targetId}: ${error?.message ?? error}`);
-          }
-          if (!coreDeleted) {
-            for (const aid of ownedAgentIds) {
-              if (VALID_OWNER_AGENT_ID_RE.test(aid)) {
-                await rm(join(hostDataDir, "agents", aid), { recursive: true, force: true }).catch(() => {});
-              }
-            }
-          }
-          removeAgentsFromSearchIndex(hostDataDir, ownedAgentIds);
-          await canvasStore.removeAgents(ownedAgentIds);
-          await webhooks.removeAgents(ownedAgentIds);
-          await automationWebhooks.removeAgents(ownedAgentIds);
-          await notifications.removeAgents(ownedAgentIds);
-          await suggestions.removeAgents(ownedAgentIds);
-          await models.removeBotRoutes(ownedAgentIds);
-          await removeUsageForAgents(join(dataDir, "usage"), ownedAgentIds);
-          await removeRoutingForAgents(join(dataDir, "routing"), ownedAgentIds);
-          usageNamesCache = null;
-          // A Bot without an ownership record is the primary user's. While the core may still list
-          // these, their records stay and name an account that no longer exists: nobody's Bots.
-          if (coreDeleted) await tenants.removeAgents(ownedAgentIds);
-        }
-        await library.removeUser(targetId);
+        const purged = await purgeUserBotData(targetId, { keepAccount: false });
         await suggestionsSettings.removeUser(targetId);
         await profile.removeUser(targetId);
         await tenants.removeUserWorkspace(targetId);
-        return sendJson(response, 200, {
-          ok: true,
-          deletedAgents: coreDeleted ? ownedAgentIds.length : 0,
-          pendingAgents: coreDeleted ? 0 : ownedAgentIds.length,
-        });
+        return sendJson(response, 200, purged);
       }
       throw new HttpError(405, "Method not allowed");
     }
