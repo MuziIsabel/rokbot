@@ -1579,6 +1579,33 @@ export async function createSelfHostServer(options = {}) {
       connections.track(found.id, response);
       if (await migrateDevice(request, response, path, migration, { url, baseUrl: canonical ?? mainOrigin })) return;
     }
+    if (request.method === "GET" && path.startsWith("/avatars/")) {
+      const found = device(request, web);
+      connections.track(found.id, response);
+      let rawId = "";
+      try {
+        rawId = decodeURIComponent(path.slice("/avatars/".length));
+      } catch {
+        throw new HttpError(400, "Bot ID 无效");
+      }
+      check(
+        rawId.length > 0 &&
+          rawId.length <= 256 &&
+          rawId === rawId.trim() &&
+          !rawId.includes("/") &&
+          !rawId.includes("\\") &&
+          !rawId.includes("\0") &&
+          rawId !== "." &&
+          rawId !== "..",
+        400,
+        "Bot ID 无效",
+      );
+      return proxyHttp(request, response, {
+        target: hostUrl,
+        path: `/avatars/${encodeURIComponent(rawId)}${url.search}`,
+        token: internalToken,
+      });
+    }
     if (
       (request.method === "POST" &&
         /^\/api\/[a-zA-Z][a-zA-Z0-9]*$/.test(path)) ||

@@ -250,3 +250,90 @@ test('mobileAppIntentRpc: ListGrokBotAgents sets viewerIsOwner and UpdateGrokBot
   assert.equal(cleared.agent.avatarVersion, 3);
   assert.deepEqual(calls.filter(c => c[0] === 'setAgentAvatarBytes').at(-1), ['setAgentAvatarBytes', { id: 'agent-1', pngBase64: null }]);
 });
+
+test('self-host server: GET /avatars/:agentId proxies authenticated Bot avatar loads and rejects invalid IDs', { skip: !dependencies && 'run npm ci --prefix host/server' }, async t => {
+  const { createSelfHostServer } = await import('../server/index.mjs');
+  const pngBytes = Buffer.from(PNG_B64, 'base64');
+  const internalToken = 'c'.repeat(40);
+  const coreCalls = [];
+  const coreUrl = await listen(t, (req, res) => {
+    coreCalls.push({ method: req.method, url: req.url, authorization: req.headers.authorization, ifNoneMatch: req.headers['if-none-match'] });
+    if (req.url === '/avatars/agent-1?v=v1') {
+      if (req.headers['if-none-match'] === '"v1"') {
+        res.writeHead(304, { etag: '"v1"' });
+        return res.end();
+      }
+      res.writeHead(200, {
+        'content-type': 'image/png',
+        'content-length': pngBytes.length,
+        etag: '"v1"',
+        'content-disposition': 'attachment',
+      });
+      return res.end(pngBytes);
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ error: 'agent has no avatar' }));
+  });
+  const dir = await mkdtemp(join(tmpdir(), 'rokbot-avatar-proxy-'));
+  const host = await createSelfHostServer({ dataDir: dir, hostUrl: coreUrl, vncUrl: coreUrl, forkVncUrl: coreUrl,
+    internalToken, speechEnv: {} });
+  await host.start(0, '127.0.0.1');
+  t.after(async () => { await host.close(); await rm(dir, { recursive: true, force: true }); });
+  await host.auth.setup(host.auth.setupKey, 'AdminPass123');
+  const { token } = await host.auth.pair({ password: 'AdminPass123', deviceName: 'Phone', platform: 'desktop', clientKind: 'android' });
+  const webDev = await host.auth.addWebDevice('Browser');
+  const origin = `http://127.0.0.1:${host.server.address().port}`;
+  const webOrigin = `http://127.0.0.1:${host.webServer.address().port}`;
+  const webCookie = host.webClient.sessionCookie(webDev.token, webOrigin).split(';')[0];
+
+  // 1. Unauthenticated requests are rejected without calling core.
+  const unauth = await fetch(`${origin}/avatars/agent-1?v=v1`);
+  assert.equal(unauth.status, 401);
+  assert.equal(coreCalls.length, 0);
+
+  // 2. Authenticated GET /avatars/:agentId?v=v1 proxies bytes, headers, and 304 conditional requests.
+  const authHeaders = { authorization: `Bearer ${token}` };
+  const ok = await fetch(`${origin}/avatars/agent-1?v=v1`, { headers: authHeaders });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get('content-type'), 'image/png');
+  assert.equal(ok.headers.get('etag'), '"v1"');
+  assert.deepEqual(Buffer.from(await ok.arrayBuffer()), pngBytes);
+  assert.equal(coreCalls.at(-1).url, '/avatars/agent-1?v=v1');
+  assert.equal(coreCalls.at(-1).authorization, `Bearer ${internalToken}`);
+
+  const notModified = await fetch(`${origin}/avatars/agent-1?v=v1`, {
+    headers: { ...authHeaders, 'if-none-match': '"v1"' },
+  });
+  assert.equal(notModified.status, 304);
+
+  // 3. Path traversal and malformed agent IDs fail with 400 before hitting core.
+  // Use raw http.request so client URL normalization does not collapse /avatars/.. before sending.
+  const rawGetStatus = reqPath => new Promise((resolve, reject) => {
+    const req = http.request(origin, { path: reqPath, method: 'GET', headers: authHeaders }, res => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  const callsBeforeBad = coreCalls.length;
+  for (const badPath of ['/avatars/', '/avatars/..', '/avatars/%2e%2e', '/avatars/a%2fb', '/avatars/a/b', '/avatars/%ZZ']) {
+    assert.equal(await rawGetStatus(badPath), 400, badPath);
+  }
+  assert.equal(coreCalls.length, callsBeforeBad);
+
+  // 4. Non-GET method is not proxied.
+  const postRes = await fetch(`${origin}/avatars/agent-1`, { method: 'POST', headers: authHeaders });
+  assert.equal(postRes.status, 404);
+  assert.equal(coreCalls.length, callsBeforeBad);
+
+  // 5. Web listener allows authenticated browser session cookie (with x-rokbot-web) and rejects missing/unheaded requests.
+  host.webClient.index = new Map();
+  const webUnauth = await fetch(`${webOrigin}/avatars/agent-1?v=v1`);
+  assert.equal(webUnauth.status, 401);
+  const webMissingHdr = await fetch(`${webOrigin}/avatars/agent-1?v=v1`, { headers: { cookie: webCookie } });
+  assert.equal(webMissingHdr.status, 403);
+  const webOk = await fetch(`${webOrigin}/avatars/agent-1?v=v1`, { headers: { cookie: webCookie, 'x-rokbot-web': '1' } });
+  assert.equal(webOk.status, 200);
+  assert.deepEqual(Buffer.from(await webOk.arrayBuffer()), pngBytes);
+});
