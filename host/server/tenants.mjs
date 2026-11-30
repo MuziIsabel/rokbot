@@ -24,11 +24,90 @@ export const VALID_TENANT_ID_RE = /^[a-z0-9][a-z0-9_-]{1,62}$/;
 export const VALID_USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;
 export const VALID_OWNER_AGENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
+export const BOX_QUOTA_PRESETS = Object.freeze({
+  standard: Object.freeze({ id: "standard", label: "2核 4G", cpus: 2, memoryMb: 4096 }),
+  high: Object.freeze({ id: "high", label: "4核 8G", cpus: 4, memoryMb: 8192 }),
+});
+export const DEFAULT_BOX_QUOTA = BOX_QUOTA_PRESETS.standard;
+export const DEFAULT_BOX_IDLE_STOP_MINUTES = 30;
+const ALLOWED_BOX_TIERS = new Map([
+  ["2:4096", BOX_QUOTA_PRESETS.standard],
+  ["4:8192", BOX_QUOTA_PRESETS.high],
+]);
+
+export function validateBoxConfig(input = {}, previous = null) {
+  check(input && typeof input === "object" && !Array.isArray(input), 400, "Box 配置无效");
+  check(
+    input.image === undefined || input.image === null || input.image === "",
+    400,
+    "Box 镜像由 Host 统一指定，不允许用户或单账号自选镜像",
+  );
+  const base = previous && typeof previous === "object"
+    ? {
+        preset: previous.preset ?? DEFAULT_BOX_QUOTA.id,
+        cpus: previous.cpus ?? DEFAULT_BOX_QUOTA.cpus,
+        memoryMb: previous.memoryMb ?? DEFAULT_BOX_QUOTA.memoryMb,
+        idleStopMinutes: previous.idleStopMinutes ?? DEFAULT_BOX_IDLE_STOP_MINUTES,
+        enabled: previous.enabled !== false,
+      }
+    : {
+        preset: DEFAULT_BOX_QUOTA.id,
+        cpus: DEFAULT_BOX_QUOTA.cpus,
+        memoryMb: DEFAULT_BOX_QUOTA.memoryMb,
+        idleStopMinutes: DEFAULT_BOX_IDLE_STOP_MINUTES,
+        enabled: true,
+      };
+
+  let cpus = base.cpus;
+  let memoryMb = base.memoryMb;
+  let preset = base.preset;
+
+  if (input.preset !== undefined) {
+    check(typeof input.preset === "string" && Object.hasOwn(BOX_QUOTA_PRESETS, input.preset), 400, "Box 规格仅支持 standard（2核4G）或 high（4核8G）");
+    const chosen = BOX_QUOTA_PRESETS[input.preset];
+    preset = chosen.id;
+    cpus = chosen.cpus;
+    memoryMb = chosen.memoryMb;
+  }
+  if (input.cpus !== undefined || input.memoryMb !== undefined) {
+    const nextCpus = input.cpus !== undefined ? Number(input.cpus) : cpus;
+    const nextMemoryMb = input.memoryMb !== undefined ? Number(input.memoryMb) : memoryMb;
+    const matched = ALLOWED_BOX_TIERS.get(`${nextCpus}:${nextMemoryMb}`);
+    check(matched, 400, "Box CPU/内存仅支持 2核4G（2/4096）或 4核8G（4/8192）");
+    preset = matched.id;
+    cpus = matched.cpus;
+    memoryMb = matched.memoryMb;
+  }
+
+  let idleStopMinutes = base.idleStopMinutes;
+  if (input.idleStopMinutes !== undefined) {
+    const mins = Number(input.idleStopMinutes);
+    check(Number.isInteger(mins) && mins >= 5 && mins <= 1440, 400, "空闲自动停止时间需为 5–1440 分钟");
+    idleStopMinutes = mins;
+  }
+
+  let enabled = base.enabled;
+  if (input.enabled !== undefined) {
+    check(typeof input.enabled === "boolean", 400, "Box 启用状态无效");
+    enabled = input.enabled;
+  }
+
+  return {
+    preset,
+    cpus,
+    memoryMb,
+    idleStopMinutes,
+    enabled,
+    onDemand: true,
+  };
+}
+
 const emptyTenants = () => ({
   version: 1,
   defaultTenantId: DEFAULT_TENANT_ID,
   primaryUserId: PRIMARY_USER_ID,
   botOwners: {},
+  userBoxes: {},
   migration: null,
 });
 
@@ -267,6 +346,45 @@ export class TenantStore {
     return safeTenantSubpath(this.dataDir, userId, "profile.json");
   }
 
+  userBoxWorkspaceDir(userId) {
+    return safeTenantSubpath(this.hostDataDir, userId, "box-workspace");
+  }
+
+  boxConfigForUser(userId) {
+    const safeId = validateUserId(userId);
+    const saved = this.store.value.userBoxes?.[safeId] ?? null;
+    const normalized = validateBoxConfig({}, saved);
+    return {
+      ...normalized,
+      updatedAt: saved?.updatedAt ?? null,
+    };
+  }
+
+  async setBoxConfigForUser(userId, patch) {
+    const safeId = validateUserId(userId);
+    let saved;
+    await this.store.mutate((state) => {
+      state.userBoxes ??= {};
+      const next = validateBoxConfig(patch, state.userBoxes[safeId] ?? null);
+      saved = {
+        ...next,
+        updatedAt: new Date().toISOString(),
+      };
+      state.userBoxes[safeId] = saved;
+    });
+    return saved;
+  }
+
+  allBoxConfigs() {
+    const out = {};
+    for (const [uid, cfg] of Object.entries(this.store.value.userBoxes ?? {})) {
+      if (VALID_USER_ID_RE.test(uid)) {
+        out[uid] = { ...validateBoxConfig({}, cfg), updatedAt: cfg?.updatedAt ?? null };
+      }
+    }
+    return out;
+  }
+
   async ensureUserWorkspace(userId, tenantId = DEFAULT_TENANT_ID) {
     const safeUserId = validateUserId(userId);
     const safeTenantId = validateTenantId(tenantId);
@@ -375,6 +493,11 @@ export class TenantStore {
   async removeUserWorkspace(userId) {
     if (userId === this.primaryUserId) return;
     const safeId = validateUserId(userId);
+    await this.store.mutate((state) => {
+      if (state.userBoxes && Object.hasOwn(state.userBoxes, safeId)) {
+        delete state.userBoxes[safeId];
+      }
+    });
     await rm(this.userDataDir(safeId), { recursive: true, force: true });
     await rm(this.userHostDir(safeId), { recursive: true, force: true });
   }

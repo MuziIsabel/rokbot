@@ -26,7 +26,7 @@ import { AvatarImage, AVATAR_IMAGE_LOCAL_PATH, AVATAR_IMAGE_RPC_PATH } from './a
 import { HarnessSettings } from './harness-settings.mjs';
 import { AutoCompactionSettings } from './auto-compaction-settings.mjs';
 import { Skills } from './skills.mjs';
-import { ExecutionNode } from './execution-node.mjs';
+import { ExecutionNode, TenantBoxManager } from './execution-node.mjs';
 import { TailcatNetwork, tailcatAdmin } from './tailcat.mjs';
 import { Plugins } from './plugins.mjs';
 import { Webhooks } from './webhooks.mjs';
@@ -98,7 +98,13 @@ import {
   sendJson,
   verifyPassword,
 } from "./security.mjs";
-import { TenantStore, PRIMARY_USER_ID, VALID_OWNER_AGENT_ID_RE } from "./tenants.mjs";
+import {
+  BOX_QUOTA_PRESETS,
+  PRIMARY_USER_ID,
+  TenantStore,
+  VALID_OWNER_AGENT_ID_RE,
+  validateBoxConfig,
+} from "./tenants.mjs";
 import {
   agentIdsInAttachmentPath,
   agentRefsByKeyName,
@@ -361,9 +367,17 @@ export async function createSelfHostServer(options = {}) {
   const skills = await new Skills(dataDir, { hostDataDir }).load();
   await provisionTeachSkill(skills);
   const network = await new TailcatNetwork(dataDir, options.tailcatOptions).load();
+  const tenantBoxes =
+    options.tenantBoxes ??
+    new TenantBoxManager({
+      tenants,
+      ...(options.boxImage ? { boxImage: options.boxImage } : {}),
+      ...(options.boxDocker ? { docker: options.boxDocker } : {}),
+    });
   // A built-in box has no execution node (issue #92): the viewer's display is resolved against the
   // shared noVNC named by ROKBOT_VNC_URL, the same origin the desktop slot already forwards to.
   const executionNode = await new ExecutionNode(dataDir, { network,
+    tenantBoxes,
     boxViewerOrigin: targets.desktop.origin,
     builtinBox: /^(1|true|yes|on)$/i.test(String(process.env.ROKBOT_BOX_BUILTIN ?? '')) }).load();
   const profile = await new Profile(dataDir).load();
@@ -803,17 +817,60 @@ export async function createSelfHostServer(options = {}) {
 
     if (path === "/admin/api/users") {
       requireAdmin(actor);
-      if (method === "GET") return sendJson(response, 200, { users: auth.users() });
+      if (method === "GET") {
+        const usersWithBox = auth.users().map((u) => ({
+          ...u,
+          box: tenantBoxes.statusForUser(u.id),
+        }));
+        return sendJson(response, 200, {
+          users: usersWithBox,
+          boxImage: tenantBoxes.boxImage,
+          boxPresets: Object.values(BOX_QUOTA_PRESETS),
+        });
+      }
       if (method === "POST") {
-        const created = await auth.createUser(await jsonBody(request));
+        const body = await jsonBody(request);
+        if (body?.box !== undefined) validateBoxConfig(body.box);
+        const created = await auth.createUser(body);
         try {
           await tenants.ensureUserWorkspace(created.id, created.tenantId);
+          if (body?.box !== undefined) {
+            await tenants.setBoxConfigForUser(created.id, body.box);
+          }
         } catch (error) {
           // No account without its workspace: it could sign in and its Bots would have no owner's folder.
           await auth.deleteUser(created.id).catch(() => {});
           throw error;
         }
-        return sendJson(response, 201, { user: created });
+        return sendJson(response, 201, {
+          user: { ...created, box: tenantBoxes.statusForUser(created.id) },
+        });
+      }
+      throw new HttpError(405, "Method not allowed");
+    }
+    const userBoxMatch = /^\/admin\/api\/users\/([a-z0-9][a-z0-9_-]{1,62})\/box(?:\/(start|stop))?$/.exec(path);
+    if (userBoxMatch) {
+      requireAdmin(actor);
+      const targetId = userBoxMatch[1];
+      const action = userBoxMatch[2] || "";
+      check(auth.user(targetId), 404, "用户不存在");
+      if (!action && method === "GET") {
+        return sendJson(response, 200, {
+          box: tenantBoxes.statusForUser(targetId),
+          boxImage: tenantBoxes.boxImage,
+          boxPresets: Object.values(BOX_QUOTA_PRESETS),
+        });
+      }
+      if (!action && (method === "PUT" || method === "PATCH")) {
+        const body = await jsonBody(request);
+        await tenants.setBoxConfigForUser(targetId, body);
+        return sendJson(response, 200, { box: tenantBoxes.statusForUser(targetId) });
+      }
+      if (action === "start" && method === "POST") {
+        return sendJson(response, 200, { box: await tenantBoxes.ensureBox(targetId) });
+      }
+      if (action === "stop" && method === "POST") {
+        return sendJson(response, 200, { box: await tenantBoxes.stopBox(targetId) });
       }
       throw new HttpError(405, "Method not allowed");
     }
@@ -823,18 +880,25 @@ export async function createSelfHostServer(options = {}) {
       const targetId = userItemMatch[1];
       if (method === "PATCH") {
         const body = await jsonBody(request);
+        if (body?.box !== undefined) validateBoxConfig(body.box);
         const result = await auth.updateUser(targetId, body, { actorId: userId, actorSessionHash: actor.hash });
+        if (body?.box !== undefined) {
+          await tenants.setBoxConfigForUser(targetId, body.box);
+        }
         if (result.user?.disabled || body?.role !== undefined || body?.password) {
           webClient.revokeUserTickets(targetId);
         }
         await revokeUserDevices(result.revokedDeviceIds);
-        return sendJson(response, 200, { user: result.user });
+        return sendJson(response, 200, {
+          user: { ...result.user, box: tenantBoxes.statusForUser(targetId) },
+        });
       }
       if (method === "DELETE") {
         const ownedAgentIds = [...tenants.agentIdsForUser(targetId)];
         const result = await auth.deleteUser(targetId, { actorId: userId });
         webClient.revokeUserTickets(targetId);
         await revokeUserDevices(result.revokedDeviceIds);
+        await tenantBoxes.stopBox(targetId, { removeNetwork: true }).catch(() => {});
         let coreDeleted = true;
         if (ownedAgentIds.length > 0) {
           coreDeleted = false;
@@ -2294,6 +2358,7 @@ export async function createSelfHostServer(options = {}) {
     prompts,
     skills,
     executionNode,
+    tenantBoxes,
     plugins, applications,
     webhooks,
     automationWebhooks,
@@ -2331,6 +2396,7 @@ export async function createSelfHostServer(options = {}) {
         throw error;
       }
       federation.start();
+      tenantBoxes.startIdleSweeper();
       void network.start(`127.0.0.1:${server.address().port}`).catch(() => {});
       if (options.modelAutoSync !== false) {
         void models.getSyncSettings().then(syncSettings => {
@@ -2340,6 +2406,7 @@ export async function createSelfHostServer(options = {}) {
       return server.address();
     },
     async close() {
+      tenantBoxes.stopIdleSweeper();
       await federation.close();
       await network.close();
       desktopCapabilities.close(); browserProviders.close();

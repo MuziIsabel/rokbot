@@ -6,6 +6,9 @@ import { JsonStore, readJson, writePrivate } from './storage.mjs';
 import { check } from './security.mjs';
 import { tailcatLink, TailcatProcess } from '../clients/shared/tailcat-process.mjs';
 import { DesktopDisplayResolver, DISPLAY_TOKEN_PARAM, PROBE_COMMAND, socketPath, withDisplayQuery } from '../runtime/box-desktop-display.mjs';
+import { TenantBoxManager } from '../deploy/tenant-box-manager.mjs';
+
+export { TenantBoxManager };
 
 export function validateExecutionNode(input, previous = {}) {
   check(input && typeof input === 'object' && !Array.isArray(input), 400, 'Invalid execution node');
@@ -42,9 +45,10 @@ const DISPLAY_REFRESH_MS = 5_000;
 /** After a failed refresh, retry promptly: the session desktop appears a moment after the image's :1. */
 const DISPLAY_RETRY_MS = 15_000;
 export class ExecutionNode {
-  constructor(dataDir, { network, boxViewerOrigin, builtinBox = false } = {}) {
+  constructor(dataDir, { network, boxViewerOrigin, builtinBox = false, tenantBoxes = null } = {}) {
     this.dataDir = dataDir;
     this.network = network;
+    this.tenantBoxes = tenantBoxes;
     this.store = new JsonStore(join(dataDir, 'execution-node.json'), { version: 1, revision: '', config: validateExecutionNode({}) });
     // A built-in box (the default deployment) has no execution node: both containers share a network
     // and the Host reaches the box's shared noVNC directly. The origin it would resolve against is
@@ -52,6 +56,20 @@ export class ExecutionNode {
     // the same way an execution node does (issue #92).
     this.boxViewerOrigin = boxViewerOrigin ?? null;
     this.builtinBox = builtinBox === true;
+  }
+  tenantBoxStatus(userId) {
+    return this.tenantBoxes ? this.tenantBoxes.statusForUser(userId) : null;
+  }
+  listTenantBoxes(userIds) {
+    return this.tenantBoxes ? this.tenantBoxes.listStatuses(userIds) : [];
+  }
+  async ensureTenantBox(userId) {
+    check(this.tenantBoxes, 503, '每用户独立 Box 管理器未启用');
+    return this.tenantBoxes.ensureBox(userId);
+  }
+  async stopTenantBox(userId, options = {}) {
+    if (!this.tenantBoxes) return null;
+    return this.tenantBoxes.stopBox(userId, options);
   }
   /**
    * The viewer origin to resolve a built-in box's display against, or null when this is not one.
