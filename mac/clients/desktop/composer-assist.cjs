@@ -1123,9 +1123,6 @@
     let bar = null;
     let currentKey = '';
     let dismissedKey = '';
-    let hideSoonTimer = 0;
-    let lastRenderedItems = [];
-    let lastItemsAgent = '';  // which Bot these items belong to: switching Bots must clear them
     let failedKey = '';          // a failed request is not retried until the conversation changes
     let activeAiSuggestions = [];
     let debounceTimer = 0;
@@ -1174,19 +1171,6 @@
       return settingsInFlight;
     };
 
-    // The strip floats above the composer: it must not push the transcript up when it appears.
-    function positionBar(el, form) {
-      try {
-        const rect = form.getBoundingClientRect();
-        el.style.position = 'fixed';
-        el.style.left = `${Math.max(8, rect.left)}px`;
-        el.style.width = `${Math.max(120, rect.width)}px`;
-        el.style.bottom = `${Math.max(8, window.innerHeight - rect.top + 4)}px`;
-        el.style.top = 'auto';
-        el.style.zIndex = '2147483000';
-      } catch {}
-    }
-
     const ensureBar = () => {
       if (bar) return bar;
       bar = doc.createElement('div');
@@ -1203,15 +1187,9 @@
       if (!settingsState.enabled) return [];
       // While the Bot works only the user's own quick phrases show: no AI items of the previous
       // state, no placeholders, nothing that changes with every streamed row.
-      if (busyNow) return lastRenderedItems.length
-        ? lastRenderedItems
-        : mergeSuggestionItems(settingsState.quickPhrases, [], []);
+      if (busyNow) return mergeSuggestionItems(settingsState.quickPhrases, [], []);
       const frequent = settingsState.learningEnabled ? recentSent.filter(frequentCache.get(currentKey) ?? []) : [];
-      const items = mergeSuggestionItems(settingsState.quickPhrases, settingsState.aiEnabled ? recentSent.filter(activeAiSuggestions) : [], frequent);
-      // An answer judged stale is cleared and asked for again, which used to blink the strip. Keep
-      // the previous items until the new ones arrive: the strip only goes away when there is really
-      // nothing to show.
-      return items.length ? items : lastRenderedItems;
+      return mergeSuggestionItems(settingsState.quickPhrases, settingsState.aiEnabled ? recentSent.filter(activeAiSuggestions) : [], frequent);
     };
 
     /** completionAllowed() for the composer as it is now. */
@@ -1302,21 +1280,15 @@
       const hasDraft = draftText.length > 0;
       const matchMode = hasDraft && focusedNow;
       const items = matchMode ? localMatchItems(draftText, input) : computeVisibleItems();
-      // No skeleton while suggestions are being generated: the floating strip covers the newest
-      // bubble. It appears once, with the answer.
-      const showSkeleton = false;
+      const showSkeleton = !matchMode && !busyNow && loading.phase === 'loading' && settingsState.enabled && settingsState.aiEnabled;
       if (!focusedNow || !settingsState.enabled || (!matchMode && dismissedKey === currentKey)
         || (matchMode && dismissedKey === `match:${draftText}`) || (items.length === 0 && !showSkeleton)) {
-        clearTimeout(hideSoonTimer);
-        hideSoonTimer = setTimeout(() => {
-          hideBarAnimated(el);
-          el.removeAttribute('aria-busy');
-          claimTranscriptBottom(doc);
-        }, 400);
+        hideBarAnimated(el);
+        el.removeAttribute('aria-busy');
+        claimTranscriptBottom(doc);
         return;
       }
       const signature = `${showSkeleton ? 'S' : ''}${items.map(item => `${item.type}=${item.text}`).join('\u001f')}`;
-      clearTimeout(hideSoonTimer);
       const wasHidden = el.hidden || el.classList.contains('rokbot-suggestions--leaving');
       if (!wasHidden && signature === barSignature) return;   // nothing changed: no re-render, no motion
       const zh = zhNow();
@@ -1335,8 +1307,6 @@
         }
       }
       barSignature = signature;
-      lastRenderedItems = items;
-      positionBar(el, form);
       el.hidden = false;
       el.textContent = '';
       clearTimeout(leavingTimer);
@@ -1398,8 +1368,19 @@
       }
       el.appendChild(scroller);
 
-      // No dismiss control: the strip follows the conversation state on its own.
-
+      const dismiss = doc.createElement('button');
+      dismiss.type = 'button';
+      dismiss.className = 'rokbot-suggestions__dismiss';
+      dismiss.setAttribute('aria-label', t(zh, '隐藏建议', 'Dismiss suggestions'));
+      dismiss.innerHTML = ICONS.close;
+      dismiss.addEventListener('click', () => {
+        if (matchMode) { dismissedKey = `match:${draftText}`; renderBar(); return; }
+        sendFeedback('dismiss', '', items);
+        dismissedKey = currentKey;
+        loading.reset();
+        renderBar();
+      });
+      el.appendChild(dismiss);
       // The strip takes room above the composer; the transcript's reserved inset lags one frame, so
       // keep a page that was at the bottom there (and hold it) while the strip changes height.
       pin?.();
@@ -1616,14 +1597,6 @@
       const input = findComposerInput(form);
       attachComposerListeners(form, input);
       const { agentId, state, quotes, key: nextKey } = snapshot();
-      // 刚发出消息时最后一条是用户自己的：把上一轮的建议丢掉，别在重新聚焦输入框时又冒出来。
-      try {
-        const recent = state.recentMessages || [];
-        const tail = recent[recent.length - 1];
-        if (tail && tail.role === 'user') { lastRenderedItems = []; barSignature = ''; }
-        // Bot A's suggestions must never show in Bot B's composer: clear them on a switch.
-        if (agentId !== lastItemsAgent) { lastItemsAgent = agentId; lastRenderedItems = []; barSignature = ''; }
-      } catch {}
       const turn = turnGate.observe({ agentId, signature: state.signature, busy: state.streaming });
       const wasBusy = busyNow;
       busyNow = !turn.idle;
@@ -1834,12 +1807,7 @@
     };
     const onCompositionStart = () => { composing = true; updateCompletion(); };
     const onCompositionEnd = () => { composing = false; setTimeout(updateCompletion, 0); };
-    const onSelectionChange = () => {
-      if (completion.ghost) positionGhost();
-      const barEl = doc.querySelector('.rokbot-suggestions');
-      const formEl = doc.querySelector('.sand-prompt-form');
-      if (barEl && formEl && !barEl.hidden) positionBar(barEl, formEl);
-    };
+    const onSelectionChange = () => { if (completion.ghost) positionGhost(); };
 
     const onInputFocus = ev => {
       if (suppressUntilRefocus && ev?.isTrusted === false) return;
