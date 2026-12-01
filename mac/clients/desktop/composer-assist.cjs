@@ -55,6 +55,10 @@
   const IDLE_SETTLE_MS = 1_200;
   // Two generations for one Bot are at least this far apart (a quote added and removed at once).
   const REGENERATE_MIN_INTERVAL_MS = 4_000;
+  // Busy detection flaps while a turn runs (the Stop button and the sidebar badge blink): a change
+  // counts only once it has held — 800ms to call the Bot busy, 1200ms to call it idle again.
+  const STREAM_BUSY_HOLD_MS = 800;
+  const STREAM_IDLE_HOLD_MS = 1_200;
   // What the user just sent (a tapped suggestion) is not suggested again for a while.
   const RECENT_SENT_TTL_MS = 10 * 60_000;
   const MAX_QUOTES = 3;
@@ -978,26 +982,59 @@
   //   1.3.0 rows -> `rows:<count>:<last message row key>`. Activity indicators (a running row, a
   //   spinner, a style attribute) and timestamp separators are outside that: they change every
   //   tick of a turn and a signature that follows them never settles and re-renders the strip.
+  //   While the last row is still streaming, its own key is replaced by `streaming` (the count stays
+  //   real): the reply is not a new state until it is done, then the signature takes the real key.
   //   The older renderer keeps `n:entryId-or-tail`.
   // Busy detection flaps while a turn streams (the sidebar badge and the Stop button blink), which
-  // made the suggestion strip hide and reappear every ~1.5s. Hold a state change until it has held
-  // for a moment: 800ms to call it busy, 1200ms to call it idle again.
-  let streamLastRaw = false;
-  let streamRawSince = 0;
-  let streamStable = false;
-  function stableStreaming(raw) {
-    const t = Date.now();
-    if (raw !== streamLastRaw) { streamLastRaw = raw; streamRawSince = t; }
-    const held = t - streamRawSince;
-    if (!streamStable && raw && held >= 800) streamStable = true;
-    if (streamStable && !raw && held >= 1200) streamStable = false;
-    return streamStable;
+  // made the suggestion strip hide and reappear every ~1.5s. Hold a change until it has held: 800ms
+  // to call the Bot busy, 1200ms to call it idle again. The hold is kept per key (the Bot on
+  // screen), so one Bot streaming does not make another look busy.
+  function createStreamStability({ busyHoldMs = STREAM_BUSY_HOLD_MS, idleHoldMs = STREAM_IDLE_HOLD_MS, now = () => Date.now() } = {}) {
+    const perKey = new Map();   // key -> { lastRaw, rawSince, stable }
+    return {
+      observe(key, raw) {
+        const k = String(key ?? '');
+        const busy = Boolean(raw);
+        const t = now();
+        const entry = perKey.get(k);
+        if (!entry) { perKey.set(k, { lastRaw: busy, rawSince: t, stable: false }); return false; }
+        if (busy !== entry.lastRaw) { entry.lastRaw = busy; entry.rawSince = t; }
+        const held = t - entry.rawSince;
+        if (!entry.stable && busy && held >= busyHoldMs) entry.stable = true;
+        if (entry.stable && !busy && held >= idleHoldMs) entry.stable = false;
+        return entry.stable;
+      },
+    };
   }
+
+  // The module's own hold. An empty Bot id is not isolated: it falls back to one shared bucket,
+  // because there is nothing to tell two panes apart by.
+  const streamStability = createStreamStability();
+  const streamStabilityKey = agentId => (typeof agentId === 'string' && agentId ? agentId : '');
+
+  // A row of the Bot's reply is still being written while it carries a running marker (a spinner or
+  // a running status the renderer adds beside the message; the message element never carries one).
+  // Its key is held steady while that is so: a key that changes every tick must not be read as
+  // "the conversation moved on".
+  const STREAMING_ROW_SELECTOR = '.sand-row-spinner, .sand-kit-spinner, [data-streaming="true"], [data-row-status="streaming"]';
+  const rowIsStreaming = row => {
+    if (!row) return false;
+    // A mark on the row itself (its running status when the renderer sets one).
+    const own = String(row.getAttribute?.('data-status') || row.getAttribute?.('data-row-status') || '').toLowerCase();
+    if (own === 'streaming' || own === 'running' || row.getAttribute?.('data-streaming') === 'true') return true;
+    // A running indicator inside the row. The message anchor is never one: if the lookup returns the
+    // row's own message, it is not a marker.
+    let hit = null;
+    try { hit = typeof row.querySelector === 'function' ? row.querySelector(STREAMING_ROW_SELECTOR) : null; } catch { hit = null; }
+    if (!hit) return false;
+    const anchor = (() => { try { return row.querySelector?.('.sand-message-action-anchor[data-role], .sand-message[data-role]'); } catch { return null; } })();
+    return hit !== anchor;
+  };
 
   function inspectTranscript(doc, agentId = '') {
     const transcript = doc.querySelector('.sand-virtual-transcript');
     const stopBtn = doc.querySelector('.sand-prompt-form button[aria-label*="Stop" i], .sand-prompt-form button[aria-label*="停止"]');
-    const streaming = stableStreaming(Boolean(stopBtn) || agentWorking(doc, agentId));
+    const streaming = streamStability.observe(streamStabilityKey(agentId), Boolean(stopBtn) || agentWorking(doc, agentId));
     if (!transcript) return { hasHistory: false, signature: 'empty', lastEntryId: '', streaming, recentMessages: [] };
     const entries = transcriptEntries(transcript);
     // 1.3.0 rows are the truth of the conversation: a row that carries no message (a running step,
@@ -1008,8 +1045,11 @@
       if (!last) return { hasHistory: false, signature: 'rows:0', lastEntryId: '', streaming, recentMessages: [] };
       return {
         hasHistory: true,
-        signature: `rows:${entries.length}:${last.id || last.role}`,
-        lastEntryId: last.id,
+        // The reply being written gets its key rewritten every tick: hold a steady placeholder for it
+        // so the signature settles. The count stays real, and once the reply is done the signature
+        // goes back to the row's own key — that change is one new state, not a jitter.
+        signature: `rows:${entries.length}:${rowIsStreaming(last.row) ? 'streaming' : (last.id || last.role)}`,
+        lastEntryId: rowIsStreaming(last.row) ? '' : last.id,
         streaming,
         recentMessages: extractVisibleMessages(doc),
       };
@@ -1024,6 +1064,7 @@
     const last = items[items.length - 1];
     const entryId = last.getAttribute('data-entry-id') || last.getAttribute('data-message-id') || '';
     const tailText = (last.textContent || '').replace(/\s+/g, ' ').trim().slice(-64);
+    if (rowIsStreaming(last)) return { hasHistory: true, signature: `${items.length}:streaming`, lastEntryId: '', streaming, recentMessages: extractVisibleMessages(doc) };
     return { hasHistory: true, signature: `${items.length}:${entryId || tailText}`, lastEntryId: entryId, streaming, recentMessages: extractVisibleMessages(doc) };
   }
 
@@ -2438,6 +2479,9 @@
     IDLE_SETTLE_MS,
     REGENERATE_MIN_INTERVAL_MS,
     createTurnGate,
+    createStreamStability,
+    STREAM_BUSY_HOLD_MS,
+    STREAM_IDLE_HOLD_MS,
     createGenerationLimiter,
     createRecentSent,
     quoteKeyOf,
