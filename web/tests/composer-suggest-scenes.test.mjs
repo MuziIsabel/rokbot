@@ -275,6 +275,18 @@ test('(a) 1.3.0 rows: the signature follows the messages, not the activity or th
   // The visible messages are the rows, without the author name decoration (data-find-skip) and
   // without a reply quote inside a sent message.
   assert.deepEqual(a.recentMessages.map(m => [m.role, m.id]), [['assistant', 'demo-1@1']]);
-  assert.match(fs.readFileSync(path.join(REPO, 'mac/clients/desktop/composer-assist.cjs'), 'utf8'),
-    /signature: `rows:\$\{entries\.length\}:\$\{last\.id \|\| last\.role\}`/);
+  // Behaviour, not source: the signature is the row count plus the last message's own key while the
+  // reply is done, and holds a steady placeholder while that row is still streaming (issue #104).
+  assert.equal(a.signature, `rows:1:demo-1@1`);
+  const streamingDoc = t => ({ querySelector: sel => (sel === '.sand-virtual-transcript' ? t : null) });
+  const streamingRow = key => {
+    const anchor = { getAttribute: name => (name === 'data-role' ? 'assistant' : null), textContent: '半句', querySelector: () => null };
+    return { hasAttribute: () => true, getAttribute: name => (name === 'data-row-key' ? key : null),
+      lastElementChild: { textContent: '0:00' },
+      querySelector: sel => (String(sel).includes('data-role') ? anchor : (String(sel).includes('spinner') ? { class: 'spin' } : null)) };
+  };
+  const s1 = assist.inspectTranscript(streamingDoc(transcript([streamingRow('demo-2@1:stream-t1')])), 'demo');
+  const s2 = assist.inspectTranscript(streamingDoc(transcript([streamingRow('demo-2@1:stream-t2')])), 'demo');
+  assert.equal(s1.signature, 'rows:1:streaming');
+  assert.equal(s2.signature, s1.signature, 'the streaming row does not jitter the signature');
 });
